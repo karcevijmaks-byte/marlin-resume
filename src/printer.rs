@@ -135,6 +135,15 @@ pub fn send_command(
     cmd: &str,
     timeout: Duration,
 ) -> Result<Vec<String>, String> {
+    send_command_inner(port, cmd, timeout, true)
+}
+
+fn send_command_inner(
+    port: &mut dyn SerialPort,
+    cmd: &str,
+    timeout: Duration,
+    auto_confirm: bool,
+) -> Result<Vec<String>, String> {
     let line = format!("{cmd}\n");
     port.write_all(line.as_bytes())
         .map_err(|e| format!("Serial write failed on '{cmd}': {e}"))?;
@@ -144,6 +153,7 @@ pub fn send_command(
     let mut reader = BufReader::new(port);
     let mut lines = Vec::new();
     let deadline = Instant::now() + timeout;
+    let mut last_auto_confirm = Instant::now() - Duration::from_secs(10);
 
     loop {
         if Instant::now() > deadline {
@@ -161,6 +171,15 @@ pub fn send_command(
                 }
                 if t.starts_with("Error:") || t.to_lowercase().contains("printer halted") {
                     return Err(format!("Printer error on '{cmd}': {t}"));
+                }
+                if auto_confirm
+                    && (t.contains("paused for user") || t.starts_with("//action:prompt_show"))
+                    && last_auto_confirm.elapsed() >= Duration::from_millis(1500)
+                {
+                    eprintln!("Auto-confirming Marlin screen prompt ({t}) -> M876 S0 / M108");
+                    let _ = reader.get_mut().write_all(b"M876 S0\nM108\n");
+                    let _ = reader.get_mut().flush();
+                    last_auto_confirm = Instant::now();
                 }
                 let is_ok = t == "ok" || t.starts_with("ok ");
                 lines.push(t);
@@ -346,6 +365,8 @@ pub fn stream_print(
     });
 
     let mut port = open_serial(&port_name, baud)?;
+    // Disable Marlin's native SD Power Loss Recovery prompt while streaming over USB
+    let _ = send_command(&mut *port, "M413 S0", Duration::from_secs(5));
     if ignore_runout {
         let _ = send_command(&mut *port, "M412 S0", Duration::from_secs(5));
     }
