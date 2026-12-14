@@ -1,0 +1,317 @@
+mod gcode;
+mod mcp;
+mod printer;
+
+use clap::{Parser, Subcommand};
+use gcode::{inspect_gcode, prepare_resume, ResumeOptions};
+use printer::{
+    get_status, list_ports, list_sd_files, load_state, open_serial, resolve_port, send_command,
+    stream_print,
+};
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Parser)]
+#[command(
+    name = "marlin-resume",
+    version,
+    about = "USB 3D-printer streamer, smart power-loss resume CLI, and MCP server for Marlin printers"
+)]
+struct Cli {
+    /// Emit machine-readable JSON output
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// List available serial ports
+    Ports,
+    /// Query printer temperatures, position, firmware, and saved print state
+    Status {
+        #[arg(short, long)]
+        port: Option<String>,
+        #[arg(short, long, default_value_t = 115200)]
+        baud: u32,
+    },
+    /// Inspect a G-code file (bounding box, layers, temps, probe point)
+    Inspect {
+        file: PathBuf,
+        #[arg(long)]
+        z: Option<f64>,
+    },
+    /// Stream a G-code file over USB to the printer (prevents sleep on Linux)
+    Print {
+        file: PathBuf,
+        #[arg(short, long)]
+        port: Option<String>,
+        #[arg(short, long, default_value_t = 115200)]
+        baud: u32,
+    },
+    /// Generate a resumed G-code from a given Z height or saved state (and optionally start printing)
+    Resume {
+        file: PathBuf,
+        #[arg(long)]
+        z: Option<f64>,
+        #[arg(long)]
+        from_line: Option<usize>,
+        #[arg(long)]
+        from_state: bool,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Only generate the resumed G-code without starting USB print
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(short, long)]
+        port: Option<String>,
+        #[arg(short, long, default_value_t = 115200)]
+        baud: u32,
+    },
+    /// Immediately heat the bed (useful right after power returns so the part stays stuck)
+    HeatBed {
+        temp: u16,
+        #[arg(short, long)]
+        port: Option<String>,
+        #[arg(short, long, default_value_t = 115200)]
+        baud: u32,
+    },
+    /// Send a single G-code command to the printer
+    Cmd {
+        gcode: String,
+        #[arg(short, long)]
+        port: Option<String>,
+        #[arg(short, long, default_value_t = 115200)]
+        baud: u32,
+    },
+    /// List files on the printer's SD card (M20)
+    SdList {
+        #[arg(short, long)]
+        port: Option<String>,
+        #[arg(short, long, default_value_t = 115200)]
+        baud: u32,
+    },
+    /// Run stdio MCP server for AI agents
+    Mcp,
+}
+
+#[cfg(target_os = "linux")]
+fn reexec_with_inhibit_if_needed() {
+    if std::env::var_os("MARLIN_RESUME_INHIBITED").is_some() {
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let status = std::process::Command::new("systemd-inhibit")
+            .arg("--what=idle:sleep")
+            .arg("--who=marlin-resume")
+            .arg("--why=3D printing via USB")
+            .arg(exe)
+            .args(args)
+            .env("MARLIN_RESUME_INHIBITED", "1")
+            .status();
+        if let Ok(s) = status {
+            std::process::exit(s.code().unwrap_or(0));
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn reexec_with_inhibit_if_needed() {}
+
+fn main() {
+    let cli = Cli::parse();
+    let res = run(cli);
+    if let Err(e) = res {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> Result<(), String> {
+    match cli.command {
+        Commands::Ports => {
+            let ports = list_ports();
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&ports).unwrap());
+            } else if ports.is_empty() {
+                println!("No serial ports found.");
+            } else {
+                for p in ports {
+                    println!(
+                        "{} [{}] {}",
+                        p.name,
+                        p.kind,
+                        p.description.unwrap_or_default()
+                    );
+                }
+            }
+        }
+        Commands::Status { port, baud } => {
+            let status = get_status(port.as_deref(), baud)?;
+            let saved = load_state();
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "status": status,
+                        "saved_state": saved,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!("Port: {}", status.port);
+                if let Some(fw) = status.firmware {
+                    println!("Firmware: {fw}");
+                }
+                if let Some(t) = status.raw_temps {
+                    println!("Temps: {t}");
+                }
+                if let Some(p) = status.raw_pos {
+                    println!("Position: {p}");
+                }
+                if let Some(zp) = status.has_z_probe {
+                    println!("Z Probe: {}", if zp { "yes" } else { "no (mechanical endstop)" });
+                }
+                if let Some(st) = saved {
+                    println!(
+                        "Saved state: {} ({:.1}% | Z={:.2} | line {} | finished={})",
+                        st.file, st.percent, st.current_z, st.current_line, st.finished
+                    );
+                }
+            }
+        }
+        Commands::Inspect { file, z } => {
+            let summary = inspect_gcode(&file, z)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+            } else {
+                println!("File: {} ({} bytes)", summary.path, summary.file_size_bytes);
+                println!(
+                    "Layers: {} | Max Z: {:.2} mm | Extrusion: {}",
+                    summary.layer_count,
+                    summary.max_z,
+                    if summary.relative_extrusion {
+                        "relative (M83)"
+                    } else {
+                        "absolute (M82)"
+                    }
+                );
+                if let Some(b) = summary.bbox {
+                    println!(
+                        "BBox: X {:.2}..{:.2} | Y {:.2}..{:.2}",
+                        b.min_x, b.max_x, b.min_y, b.max_y
+                    );
+                }
+                println!(
+                    "Temps: nozzle={:?}°C, bed={:?}°C, fan={:?}",
+                    summary.nozzle_temp, summary.bed_temp, summary.fan_speed
+                );
+                if let Some((px, py)) = summary.probe_point {
+                    println!("Suggested probe XY: X={px:.2}, Y={py:.2}");
+                }
+            }
+        }
+        Commands::Print { file, port, baud } => {
+            reexec_with_inhibit_if_needed();
+            stream_print(&file, port.as_deref(), baud)?;
+        }
+        Commands::Resume {
+            file,
+            z,
+            from_line,
+            from_state,
+            out,
+            dry_run,
+            port,
+            baud,
+        } => {
+            let (target_z, line_opt) = if from_state {
+                let st = load_state().ok_or("No saved state found in state.json")?;
+                (Some(st.current_z), Some(st.current_line))
+            } else {
+                (z, from_line)
+            };
+
+            let out_path = out.unwrap_or_else(|| {
+                let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("resumed");
+                file.with_file_name(format!("{stem}_resume.gcode"))
+            });
+
+            let res = prepare_resume(
+                &file,
+                &out_path,
+                &ResumeOptions {
+                    target_z,
+                    from_line: line_opt,
+                    ..Default::default()
+                },
+            )?;
+
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!(
+                    "Prepared {} (Z={:.2}, line {}, {} commands, {}°C/{}°C)",
+                    res.output_path,
+                    res.resume_z,
+                    res.start_line,
+                    res.commands_written,
+                    res.nozzle_temp,
+                    res.bed_temp
+                );
+            }
+
+            if !dry_run {
+                reexec_with_inhibit_if_needed();
+                stream_print(&out_path, port.as_deref(), baud)?;
+            }
+        }
+        Commands::HeatBed { temp, port, baud } => {
+            let port_name = resolve_port(port.as_deref())?;
+            let mut ser = open_serial(&port_name, baud)?;
+            let cmd = format!("M140 S{temp}");
+            send_command(&mut *ser, &cmd, Duration::from_secs(5))?;
+            if cli.json {
+                println!("{}", serde_json::json!({ "ok": true, "bed_temp": temp }));
+            } else {
+                println!("Bed heating set to {temp}°C on {port_name}");
+            }
+        }
+        Commands::Cmd { gcode, port, baud } => {
+            let port_name = resolve_port(port.as_deref())?;
+            let mut ser = open_serial(&port_name, baud)?;
+            let resp = send_command(&mut *ser, &gcode, Duration::from_secs(60))?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "gcode": gcode,
+                        "response": resp
+                    }))
+                    .unwrap()
+                );
+            } else {
+                for l in resp {
+                    println!("{l}");
+                }
+            }
+        }
+        Commands::SdList { port, baud } => {
+            let files = list_sd_files(port.as_deref(), baud)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&files).unwrap());
+            } else {
+                for f in files {
+                    println!("{f}");
+                }
+            }
+        }
+        Commands::Mcp => {
+            mcp::run_mcp_server()?;
+        }
+    }
+    Ok(())
+}
