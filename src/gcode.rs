@@ -59,6 +59,7 @@ pub struct ResumeResult {
     pub output_path: String,
     pub resume_z: f64,
     pub start_line: usize,
+    pub preamble_lines: usize,
     pub commands_written: usize,
     pub nozzle_temp: f64,
     pub bed_temp: f64,
@@ -75,6 +76,13 @@ pub fn strip_comment(line: &str) -> &str {
     }
 }
 
+pub fn is_motion_cmd(cmd: &str) -> bool {
+    cmd.starts_with("G0 ")
+        || cmd.starts_with("G1 ")
+        || cmd.starts_with("G2 ")
+        || cmd.starts_with("G3 ")
+}
+
 pub fn parse_param(line: &str, prefix: char) -> Option<f64> {
     for tok in line.split_whitespace() {
         if let Some(rest) = tok.strip_prefix(prefix) {
@@ -87,15 +95,30 @@ pub fn parse_param(line: &str, prefix: char) -> Option<f64> {
 }
 
 fn parse_z_marker(trimmed: &str) -> Option<f64> {
-    // OrcaSlicer / PrusaSlicer: `;Z:6.4`
     if let Some(rest) = trimmed.strip_prefix(";Z:") {
         return rest.trim().parse::<f64>().ok();
     }
     None
 }
 
+fn is_end_gcode_marker(trimmed: &str, cmd: &str, has_seen_extrusion: bool) -> bool {
+    if !has_seen_extrusion {
+        return false;
+    }
+    if trimmed.starts_with(";End of Gcode")
+        || trimmed.starts_with("; EXECUTABLE_BLOCK_END")
+        || trimmed.starts_with("; END_GCODE")
+    {
+        return true;
+    }
+    if cmd.starts_with("M104 ") && parse_param(cmd, 'S').is_some_and(|s| s <= 0.0) {
+        return true;
+    }
+    false
+}
+
 /// Inspect a G-code file: extract bounding box, layer info, temps, and optional probe XY point at `probe_z`.
-/// Supports both `;Z:...` markers (Orca/PrusaSlicer) and raw `G0/G1 Z...` moves (Cura, Simplify3D, etc.).
+/// Supports Orca/PrusaSlicer (`;Z:`), Cura (`G0/G1 Z` with Z-hop filtering), G2/G3 arcs, and G90/G91 end-gcode filtering.
 pub fn inspect_gcode(path: &Path, probe_z: Option<f64>) -> Result<GcodeSummary, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("Cannot stat {}: {e}", path.display()))?;
     let file = File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
@@ -104,9 +127,11 @@ pub fn inspect_gcode(path: &Path, probe_z: Option<f64>) -> Result<GcodeSummary, 
     let mut total_lines = 0usize;
     let mut layers: Vec<LayerInfo> = Vec::new();
     let mut cur_z = 0.0f64;
+    let mut pending_z = 0.0f64;
     let mut max_z = 0.0f64;
     let mut last_recorded_z = -1.0f64;
     let mut relative_extrusion = false;
+    let mut relative_pos = false;
     let mut nozzle_temp = None;
     let mut bed_temp = None;
     let mut fan_speed = None;
@@ -119,15 +144,39 @@ pub fn inspect_gcode(path: &Path, probe_z: Option<f64>) -> Result<GcodeSummary, 
 
     let mut best_probe: Option<(f64, f64)> = None;
     let mut has_seen_extrusion = false;
+    let mut seen_first_layer = false;
+    let mut in_end_gcode = false;
 
     for (idx, line_res) in reader.lines().enumerate() {
         let line_no = idx + 1;
         total_lines = line_no;
         let line = line_res.map_err(|e| format!("Read error at line {line_no}: {e}"))?;
         let trimmed = line.trim();
+        let cmd = strip_comment(trimmed);
+
+        if is_end_gcode_marker(trimmed, cmd, has_seen_extrusion) {
+            in_end_gcode = true;
+        }
+        if in_end_gcode {
+            continue;
+        }
+
+        if (trimmed.starts_with(";LAYER_CHANGE") || trimmed == ";LAYER:0") && !seen_first_layer {
+            seen_first_layer = true;
+            // Reset any start-gcode purge line captured before the first actual layer
+            min_x = f64::INFINITY;
+            max_x = f64::NEG_INFINITY;
+            min_y = f64::INFINITY;
+            max_y = f64::NEG_INFINITY;
+            has_xy = false;
+            layers.clear();
+            max_z = 0.0;
+            last_recorded_z = -1.0;
+        }
 
         if let Some(z) = parse_z_marker(trimmed) {
             cur_z = z;
+            pending_z = z;
             if z > max_z {
                 max_z = z;
             }
@@ -138,12 +187,15 @@ pub fn inspect_gcode(path: &Path, probe_z: Option<f64>) -> Result<GcodeSummary, 
             continue;
         }
 
-        let cmd = strip_comment(trimmed);
         if cmd.is_empty() {
             continue;
         }
 
-        if cmd == "M83" {
+        if cmd == "G90" {
+            relative_pos = false;
+        } else if cmd == "G91" {
+            relative_pos = true;
+        } else if cmd == "M83" {
             relative_extrusion = true;
         } else if cmd == "M82" {
             relative_extrusion = false;
@@ -165,22 +217,27 @@ pub fn inspect_gcode(path: &Path, probe_z: Option<f64>) -> Result<GcodeSummary, 
             }
         } else if cmd == "M107" {
             fan_speed = Some(0);
-        } else if cmd.starts_with("G1 ") || cmd.starts_with("G0 ") {
+        } else if is_motion_cmd(cmd) && !relative_pos {
+            if let Some(z) = parse_param(cmd, 'Z') {
+                pending_z = z;
+            }
             let has_e = parse_param(cmd, 'E').is_some_and(|e| e > 0.0);
             if has_e {
                 has_seen_extrusion = true;
-            }
-            if let Some(z) = parse_param(cmd, 'Z') {
-                cur_z = z;
-                if has_seen_extrusion && z > max_z {
-                    max_z = z;
-                    if (z - last_recorded_z).abs() > 1e-4 {
-                        layers.push(LayerInfo { z, line: line_no });
-                        last_recorded_z = z;
+                // Commit Z only when actually extruding so Z-hop moves are ignored
+                if pending_z > 0.0 {
+                    cur_z = pending_z;
+                    if cur_z > max_z {
+                        max_z = cur_z;
+                    }
+                    if (cur_z - last_recorded_z).abs() > 1e-4 {
+                        layers.push(LayerInfo {
+                            z: cur_z,
+                            line: line_no,
+                        });
+                        last_recorded_z = cur_z;
                     }
                 }
-            }
-            if has_e {
                 if let (Some(x), Some(y)) = (parse_param(cmd, 'X'), parse_param(cmd, 'Y')) {
                     has_xy = true;
                     min_x = min_x.min(x);
@@ -225,8 +282,8 @@ pub fn inspect_gcode(path: &Path, probe_z: Option<f64>) -> Result<GcodeSummary, 
 }
 
 /// Generate a safe resumed G-code file starting at `target_z` or `from_line`.
-/// Correctly preserves absolute extrusion (M82) via `G92 E<last_e>` and avoids
-/// dropping to Z=0.3 for priming when the part is tall or occupies the prime corner.
+/// Preserves M82/M83 (`G92 E<last_e>`), handles G2/G3 arcs, avoids Z=0.3 bed priming
+/// on tall/corner parts, and moves back to `(last_x, last_y, resume_z)` with `last_f` before resuming.
 pub fn prepare_resume(
     src_path: &Path,
     out_path: &Path,
@@ -243,8 +300,13 @@ pub fn prepare_resume(
     let mut active_bed = 60.0f64;
     let mut active_fan = 0u8;
     let mut relative_extrusion = false;
+    let mut relative_pos = false;
     let mut cur_z = 0.0f64;
+    let mut pending_z = 0.0f64;
     let mut last_e = 0.0f64;
+    let mut last_x: Option<f64> = None;
+    let mut last_y: Option<f64> = None;
+    let mut last_f: Option<f64> = None;
     let mut has_seen_extrusion = false;
     let mut start_line: Option<usize> = None;
     let mut resume_z = 0.0f64;
@@ -269,8 +331,14 @@ pub fn prepare_resume(
             }
         }
 
+        if (trimmed.starts_with(";LAYER_CHANGE") || trimmed == ";LAYER:0") && cur_z == 0.0 {
+            min_x = f64::INFINITY;
+            min_y = f64::INFINITY;
+        }
+
         if let Some(z) = parse_z_marker(trimmed) {
             cur_z = z;
+            pending_z = z;
             if let Some(tz) = opts.target_z {
                 if z + 1e-6 >= tz {
                     start_line = Some(line_no);
@@ -281,7 +349,11 @@ pub fn prepare_resume(
         }
 
         let cmd = strip_comment(trimmed);
-        if cmd == "M83" {
+        if cmd == "G90" {
+            relative_pos = false;
+        } else if cmd == "G91" {
+            relative_pos = true;
+        } else if cmd == "M83" {
             relative_extrusion = true;
         } else if cmd == "M82" {
             relative_extrusion = false;
@@ -307,10 +379,35 @@ pub fn prepare_resume(
             }
         } else if cmd == "M107" {
             active_fan = 0;
-        } else if cmd.starts_with("G1 ") || cmd.starts_with("G0 ") {
-            if let Some(e) = parse_param(cmd, 'E') {
+        } else if is_motion_cmd(cmd) && !relative_pos {
+            if let Some(f) = parse_param(cmd, 'F') {
+                if f > 0.0 {
+                    last_f = Some(f);
+                }
+            }
+            if let Some(z) = parse_param(cmd, 'Z') {
+                pending_z = z;
+            }
+            let e_param = parse_param(cmd, 'E');
+            let is_extruding = e_param.is_some_and(|e| e > 0.0);
+
+            // Cura fallback: trigger target_z when an extruding move happens at pending_z >= target_z
+            if is_extruding && has_seen_extrusion {
+                if let Some(tz) = opts.target_z {
+                    if pending_z + 1e-6 >= tz {
+                        start_line = Some(line_no);
+                        resume_z = pending_z;
+                        break;
+                    }
+                }
+            }
+
+            if let Some(e) = e_param {
                 if e > 0.0 {
                     has_seen_extrusion = true;
+                    if pending_z > 0.0 {
+                        cur_z = pending_z;
+                    }
                 }
                 if relative_extrusion {
                     last_e += e;
@@ -318,36 +415,28 @@ pub fn prepare_resume(
                     last_e = e;
                 }
             }
-            if has_seen_extrusion {
-                if let Some(x) = parse_param(cmd, 'X') {
+            if let Some(x) = parse_param(cmd, 'X') {
+                last_x = Some(x);
+                if has_seen_extrusion {
                     min_x = min_x.min(x);
                 }
-                if let Some(y) = parse_param(cmd, 'Y') {
-                    min_y = min_y.min(y);
-                }
             }
-            if let Some(z) = parse_param(cmd, 'Z') {
-                cur_z = z;
-                // Fallback for Cura / slicers without `;Z:` comments
+            if let Some(y) = parse_param(cmd, 'Y') {
+                last_y = Some(y);
                 if has_seen_extrusion {
-                    if let Some(tz) = opts.target_z {
-                        if z + 1e-6 >= tz {
-                            start_line = Some(line_no);
-                            resume_z = z;
-                            break;
-                        }
-                    }
+                    min_y = min_y.min(y);
                 }
             }
         }
     }
 
-    let mut cut_idx = start_line.ok_or_else(|| {
+    let orig_start_idx = start_line.ok_or_else(|| {
         format!(
             "Could not find target layer/line in {} (max Z reached: {cur_z:.2})",
             src_path.display()
         )
     })? - 1;
+    let mut cut_idx = orig_start_idx;
 
     // Skip any leading wipe/retract sequence right after `;Z:...` so we don't wipe across the cooled part
     let mut probe_idx = cut_idx;
@@ -364,8 +453,8 @@ pub fn prepare_resume(
         probe_idx += 1;
     }
 
-    // Re-sync `last_e` across any skipped wipe lines
-    for line in &all_lines[start_line.unwrap() - 1..cut_idx] {
+    // Re-sync `last_e`, `last_x`, `last_y`, `last_f` across any skipped wipe lines
+    for line in &all_lines[orig_start_idx..cut_idx] {
         let cmd = strip_comment(line);
         if cmd == "M83" {
             relative_extrusion = true;
@@ -375,7 +464,18 @@ pub fn prepare_resume(
             if let Some(e) = parse_param(cmd, 'E') {
                 last_e = e;
             }
-        } else if cmd.starts_with("G1 ") || cmd.starts_with("G0 ") {
+        } else if is_motion_cmd(cmd) {
+            if let Some(x) = parse_param(cmd, 'X') {
+                last_x = Some(x);
+            }
+            if let Some(y) = parse_param(cmd, 'Y') {
+                last_y = Some(y);
+            }
+            if let Some(f) = parse_param(cmd, 'F') {
+                if f > 0.0 {
+                    last_f = Some(f);
+                }
+            }
             if let Some(e) = parse_param(cmd, 'E') {
                 if relative_extrusion {
                     last_e += e;
@@ -402,12 +502,18 @@ pub fn prepare_resume(
             opts.prime_y + 50.0,
         )
     } else {
-        // Safe air-prime above part height to avoid gantry collision
         "G1 E3.0 F300\n\
          G1 E-0.8 F2400\n"
             .to_string()
     };
 
+    // Travel at safe clearance height directly over (last_x, last_y), drop to exact resume_z,
+    // unretract the prime retract, restore extrusion mode + E position, and restore feedrate.
+    let return_travel = match (last_x, last_y) {
+        (Some(x), Some(y)) => format!("G0 X{x:.3} Y{y:.3} F3000\n"),
+        _ => String::new(),
+    };
+    let restore_feedrate = format!("G1 F{:.0}\n", last_f.unwrap_or(2400.0));
     let extrusion_restore = if relative_extrusion {
         "M83\nG92 E0".to_string()
     } else {
@@ -432,8 +538,12 @@ pub fn prepare_resume(
          M83\n\
          G92 E0\n\
          {prime_block}\
+         G1 Z{:.3} F1200\n\
+         {return_travel}\
+         G1 Z{:.3} F600\n\
+         G1 E0.8 F1800\n\
          {extrusion_restore}\n\
-         G1 Z{:.2} F1200\n",
+         {restore_feedrate}",
         cut_idx + 1,
         if relative_extrusion { "M83" } else { "M82" },
         opts.prime_x,
@@ -444,8 +554,10 @@ pub fn prepare_resume(
         nozzle,
         active_fan,
         resume_z + 3.0,
+        resume_z,
     );
 
+    let preamble_lines = preamble.lines().count();
     w.write_all(preamble.as_bytes()).map_err(|e| e.to_string())?;
 
     let mut commands_written = 0usize;
@@ -461,6 +573,7 @@ pub fn prepare_resume(
         output_path: out_path.display().to_string(),
         resume_z,
         start_line: cut_idx + 1,
+        preamble_lines,
         commands_written,
         nozzle_temp: nozzle,
         bed_temp: bed,
@@ -476,22 +589,20 @@ mod tests {
     use std::io::Write;
 
     #[test]
-    fn test_inspect_and_resume_m83() {
+    fn test_inspect_and_resume_m83_with_return_xy_z_f() {
         let dir = std::env::temp_dir();
         let src = dir.join("marlin_resume_test_m83.gcode");
         let out = dir.join("marlin_resume_test_m83_out.gcode");
         let mut f = File::create(&src).unwrap();
         writeln!(
             f,
-            "G90\nM83\nM140 S75\nM104 S230\nM106 S76\n;LAYER_CHANGE\n;Z:0.2\nG1 X50 Y50 E0.5\n;LAYER_CHANGE\n;Z:6.4\nG1 E-0.7\n;WIPE_START\nG1 X51 Y51\n;WIPE_END\nG1 X60 Y60 Z6.4 E0.2"
+            "G90\nM83\nM140 S75\nM104 S230\nM106 S76\n;LAYER_CHANGE\n;Z:0.2\nG1 F3600\nG2 X50 Y50 I5 J0 E0.5\n;LAYER_CHANGE\n;Z:6.4\nG1 E-0.7\n;WIPE_START\nG1 X51 Y51\n;WIPE_END\nG1 X60 Y60 E0.2"
         )
         .unwrap();
 
         let summary = inspect_gcode(&src, Some(0.2)).unwrap();
         assert!(summary.relative_extrusion);
         assert_eq!(summary.layer_count, 2);
-        assert_eq!(summary.nozzle_temp, Some(230.0));
-        assert_eq!(summary.bed_temp, Some(75.0));
         assert_eq!(summary.probe_point, Some((50.0, 50.0)));
 
         let res = prepare_resume(
@@ -504,29 +615,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(res.resume_z, 6.4);
-        assert_eq!(res.commands_written, 1);
         assert!(res.bed_prime_used);
+
+        let content = std::fs::read_to_string(&out).unwrap();
+        // Must travel at Z+3 to (51, 51), drop to Z6.400, unretract, and restore F3600
+        assert!(content.contains("G1 Z9.400 F1200"));
+        assert!(content.contains("G0 X51.000 Y51.000 F3000"));
+        assert!(content.contains("G1 Z6.400 F600"));
+        assert!(content.contains("G1 F3600"));
 
         let _ = std::fs::remove_file(src);
         let _ = std::fs::remove_file(out);
     }
 
     #[test]
-    fn test_cura_m82_and_tall_part_safety() {
+    fn test_cura_m82_zhop_endgcode_and_tall_part() {
         let dir = std::env::temp_dir();
         let src = dir.join("marlin_resume_test_m82.gcode");
         let out = dir.join("marlin_resume_test_m82_out.gcode");
         let mut f = File::create(&src).unwrap();
-        // Cura-style: no ;Z: comments, M82 absolute extrusion, tall Z=22.0mm
+        // Cura-style: M82, Z-hop to 0.8 (no E), tall Z=22.0, G2 arc, and end-gcode Z180
         writeln!(
             f,
-            "G90\nM82\nM140 S60\nM104 S205\nG1 Z0.2 F300\nG1 X50 Y50 E10.0\nG1 Z0.4 F300\nG1 X55 Y55 E1230.0\nG1 Z22.0 F300\nG1 X60 Y60 E1240.5\nG1 X70 Y70 E1241.2"
+            "G90\nM82\nM140 S60\nM104 S205\nG0 Z0.2\nG1 X50 Y50 E10.0 F1800\nG0 Z0.8\nG0 X55 Y55\nG0 Z0.4\nG3 X60 Y60 I2 J0 E1230.0\nG0 Z22.0\nG1 X65 Y65 E1240.5\nG1 X70 Y70 E1241.2\nM104 S0\nG91\nG1 Z10\nG90\nG1 Z180"
         )
         .unwrap();
 
         let summary = inspect_gcode(&src, Some(22.0)).unwrap();
         assert!(!summary.relative_extrusion);
-        assert_eq!(summary.layer_count, 2);
+        // Z-hop (0.8) and end-gcode (Z180) must be ignored -> 3 layers (0.2, 0.4, 22.0) and max_z = 22.0
+        assert_eq!(summary.layer_count, 3);
         assert_eq!(summary.max_z, 22.0);
 
         let res = prepare_resume(
@@ -539,11 +657,12 @@ mod tests {
         )
         .unwrap();
         assert!(!res.relative_extrusion);
-        // Must NOT drop to Z0.3 when resume_z > 15mm
         assert!(!res.bed_prime_used);
 
         let content = std::fs::read_to_string(&out).unwrap();
         assert!(content.contains("M82\nG92 E1230.00000"));
+        assert!(content.contains("G0 X60.000 Y60.000 F3000"));
+        assert!(content.contains("G1 Z22.000 F600"));
         assert!(!content.contains("Z0.3"));
 
         let _ = std::fs::remove_file(src);

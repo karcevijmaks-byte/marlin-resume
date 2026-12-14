@@ -1,4 +1,6 @@
-use crate::gcode::{inspect_gcode, parse_param, prepare_resume, strip_comment, ResumeOptions};
+use crate::gcode::{
+    inspect_gcode, is_motion_cmd, parse_param, prepare_resume, strip_comment, ResumeOptions,
+};
 use serde::{Deserialize, Serialize};
 use serialport::{SerialPort, SerialPortType};
 use std::fs::File;
@@ -7,6 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Marlin planner buffer typically holds ~16 lookahead moves acknowledged with `ok`
+/// before physical execution finishes. Rewind slightly on power loss to avoid missing wall segments.
+const MARLIN_BUFFER_REWIND: usize = 18;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PortInfo {
@@ -206,30 +212,58 @@ pub fn list_sd_files(port_opt: Option<&str>, baud: u32) -> Result<Vec<String>, S
         .collect())
 }
 
-fn load_commands(gcode_path: &Path) -> Result<Vec<(usize, f64, String)>, String> {
+/// Load executable G-code commands with `(orig_file_line, printing_z, cmd)`.
+/// Tracks Z-hop safely (only commits Z when extruding) and respects G90/G91.
+/// When loading a resumed file, maps lines back to the original G-code line numbers.
+fn load_commands(
+    gcode_path: &Path,
+    preamble_lines: usize,
+    orig_start_line: usize,
+    initial_z: f64,
+) -> Result<Vec<(usize, f64, String)>, String> {
     let file = File::open(gcode_path).map_err(|e| format!("Cannot open {}: {e}", gcode_path.display()))?;
     let reader = BufReader::new(file);
 
     let mut cmds = Vec::new();
-    let mut cur_z = 0.0f64;
+    let mut cur_z = initial_z;
+    let mut pending_z = initial_z;
+    let mut relative_pos = false;
+
     for (idx, line_res) in reader.lines().enumerate() {
         let line_no = idx + 1;
+        let orig_line = if preamble_lines == 0 {
+            line_no
+        } else if line_no <= preamble_lines {
+            orig_start_line
+        } else {
+            orig_start_line + (line_no - preamble_lines - 1)
+        };
+
         let raw = line_res.map_err(|e| format!("Read error: {e}"))?;
         let trimmed = raw.trim();
         if let Some(z_str) = trimmed.strip_prefix(";Z:") {
             if let Ok(z) = z_str.trim().parse::<f64>() {
                 cur_z = z;
+                pending_z = z;
             }
         }
         let cmd = strip_comment(trimmed);
-        if !cmd.is_empty() {
-            if (cmd.starts_with("G0 ") || cmd.starts_with("G1 ")) && parse_param(cmd, 'E').is_none() {
-                if let Some(z) = parse_param(cmd, 'Z') {
-                    cur_z = z;
-                }
-            }
-            cmds.push((line_no, cur_z, cmd.to_string()));
+        if cmd.is_empty() {
+            continue;
         }
+        if cmd == "G90" {
+            relative_pos = false;
+        } else if cmd == "G91" {
+            relative_pos = true;
+        } else if is_motion_cmd(cmd) && !relative_pos && line_no > preamble_lines {
+            if let Some(z) = parse_param(cmd, 'Z') {
+                pending_z = z;
+            }
+            if parse_param(cmd, 'E').is_some_and(|e| e > 0.0) && pending_z > 0.0 {
+                cur_z = pending_z;
+            }
+        }
+        cmds.push((orig_line, cur_z, cmd.to_string()));
     }
     Ok(cmds)
 }
@@ -295,9 +329,11 @@ pub fn stream_print(
     baud: u32,
     auto_recover: bool,
 ) -> Result<(), String> {
-    let mut active_path = gcode_path.to_path_buf();
+    // Always keep reference to the original source G-code so multiple blackouts never nest `_autorecover`
+    let original_path = gcode_path.to_path_buf();
+    let mut active_path = original_path.clone();
     let mut port_name = resolve_port(port_opt)?;
-    let mut cmds = load_commands(&active_path)?;
+    let mut cmds = load_commands(&active_path, 0, 1, 0.0)?;
     if cmds.is_empty() {
         return Err("No G-code commands found in file.".to_string());
     }
@@ -323,11 +359,10 @@ pub fn stream_print(
 
         let start = Instant::now();
         let mut last_log = Instant::now() - Duration::from_secs(20);
-        let mut last_ok_line = 1usize;
-        let mut last_ok_z = 0.0f64;
+        let mut last_ok_idx = 0usize;
         let mut lost_connection = false;
 
-        for (i, (line_no, z, cmd)) in cmds.iter().enumerate() {
+        for (i, (orig_line, z, cmd)) in cmds.iter().enumerate() {
             if !running.load(Ordering::SeqCst) {
                 eprintln!("\nInterrupted! Cooling down and lifting Z+10mm...");
                 for stop_cmd in ["M104 S0", "M140 S0", "M107", "G91", "G1 Z10 F600", "G90"] {
@@ -347,27 +382,32 @@ pub fn stream_print(
                 if !auto_recover {
                     return Err(err);
                 }
-                eprintln!("\nConnection/power lost at line {last_ok_line}, Z={last_ok_z:.2}mm: {err}");
+                // Rewind by MARLIN_BUFFER_REWIND commands to compensate for Marlin's ~16-move planner queue
+                let rewind_idx = last_ok_idx.saturating_sub(MARLIN_BUFFER_REWIND);
+                let (rec_line, rec_z, _) = &cmds[rewind_idx];
+                eprintln!(
+                    "\nConnection/power lost at line {orig_line} (rewinding {MARLIN_BUFFER_REWIND} cmds -> line {rec_line}, Z={rec_z:.2}mm): {err}"
+                );
                 save_state(&PrintState {
-                    file: active_path.display().to_string(),
+                    file: original_path.display().to_string(),
                     port: port_name.clone(),
                     baud,
-                    current_line: last_ok_line,
+                    current_line: *rec_line,
                     total_commands: total,
-                    current_z: last_ok_z,
-                    percent: (i as f64) * 100.0 / (total as f64),
+                    current_z: *rec_z,
+                    percent: (rewind_idx as f64) * 100.0 / (total as f64),
                     finished: false,
                     updated_unix: std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs())
                         .unwrap_or(0),
                 });
+                last_ok_idx = rewind_idx;
                 lost_connection = true;
                 break;
             }
 
-            last_ok_line = *line_no;
-            last_ok_z = *z;
+            last_ok_idx = i;
 
             let idx = i + 1;
             let pct = (idx as f64) * 100.0 / (total as f64);
@@ -377,12 +417,12 @@ pub fn stream_print(
                 || cmd.starts_with("M190")
             {
                 let mins = start.elapsed().as_secs() / 60;
-                eprintln!("{pct:5.1}% | Z={z:.2} | line {line_no} | {mins}m | {cmd}");
+                eprintln!("{pct:5.1}% | Z={z:.2} | line {orig_line} | {mins}m | {cmd}");
                 save_state(&PrintState {
-                    file: active_path.display().to_string(),
+                    file: original_path.display().to_string(),
                     port: port_name.clone(),
                     baud,
-                    current_line: *line_no,
+                    current_line: *orig_line,
                     total_commands: total,
                     current_z: *z,
                     percent: pct,
@@ -401,40 +441,44 @@ pub fn stream_print(
             return Ok(());
         }
 
-        // Wait for printer to come back online, heat bed immediately from G-code, home safely, and resume
+        let (rec_line, rec_z, _) = &cmds[last_ok_idx];
+        let rec_line = *rec_line;
+        let rec_z = *rec_z;
+
+        // Wait for printer to come back online, heat bed immediately from original G-code, home safely, and resume
         drop(port);
         let (new_port_name, mut new_port) = wait_for_reconnect(port_opt, baud, &running)?;
         port_name = new_port_name;
 
-        let resume_out = active_path.with_file_name(format!(
+        let resume_out = original_path.with_file_name(format!(
             "{}_autorecover.gcode",
-            active_path
+            original_path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("print")
         ));
         let res = prepare_resume(
-            &active_path,
+            &original_path,
             &resume_out,
             &ResumeOptions {
-                target_z: Some(last_ok_z),
-                from_line: Some(last_ok_line),
+                target_z: Some(rec_z),
+                from_line: Some(rec_line),
                 ..Default::default()
             },
         )?;
 
-        // Immediately restore bed heat from the G-code before homing so part stays adhered
+        // Immediately restore bed heat from the original G-code before homing so part stays adhered
         let bed_cmd = format!("M140 S{:.0}", res.bed_temp);
         let _ = send_command(&mut *new_port, &bed_cmd, Duration::from_secs(5));
         eprintln!(
-            "Auto-recovering from line {} (Z={:.2}mm, nozzle={:.0}°C, bed={:.0}°C)...",
+            "Auto-recovering from original line {} (Z={:.2}mm, nozzle={:.0}°C, bed={:.0}°C)...",
             res.start_line, res.resume_z, res.nozzle_temp, res.bed_temp
         );
 
-        send_recovery_homing(&mut *new_port, &active_path, last_ok_z)?;
+        send_recovery_homing(&mut *new_port, &original_path, rec_z)?;
 
         active_path = resume_out;
-        cmds = load_commands(&active_path)?;
+        cmds = load_commands(&active_path, res.preamble_lines, res.start_line, res.resume_z)?;
         port = new_port;
     }
 }
