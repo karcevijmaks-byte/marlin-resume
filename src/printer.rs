@@ -1,4 +1,4 @@
-use crate::gcode::{inspect_gcode, prepare_resume, strip_comment, ResumeOptions};
+use crate::gcode::{inspect_gcode, parse_param, prepare_resume, strip_comment, ResumeOptions};
 use serde::{Deserialize, Serialize};
 use serialport::{SerialPort, SerialPortType};
 use std::fs::File;
@@ -223,6 +223,11 @@ fn load_commands(gcode_path: &Path) -> Result<Vec<(usize, f64, String)>, String>
         }
         let cmd = strip_comment(trimmed);
         if !cmd.is_empty() {
+            if (cmd.starts_with("G0 ") || cmd.starts_with("G1 ")) && parse_param(cmd, 'E').is_none() {
+                if let Some(z) = parse_param(cmd, 'Z') {
+                    cur_z = z;
+                }
+            }
             cmds.push((line_no, cur_z, cmd.to_string()));
         }
     }
