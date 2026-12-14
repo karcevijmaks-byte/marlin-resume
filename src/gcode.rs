@@ -169,6 +169,7 @@ pub fn inspect_gcode(path: &Path, probe_z: Option<f64>) -> Result<GcodeSummary, 
             min_y = f64::INFINITY;
             max_y = f64::NEG_INFINITY;
             has_xy = false;
+            best_probe = None;
             layers.clear();
             max_z = 0.0;
             last_recorded_z = -1.0;
@@ -308,6 +309,7 @@ pub fn prepare_resume(
     let mut last_y: Option<f64> = None;
     let mut last_f: Option<f64> = None;
     let mut has_seen_extrusion = false;
+    let mut seen_first_layer = false;
     let mut start_line: Option<usize> = None;
     let mut resume_z = 0.0f64;
 
@@ -331,7 +333,8 @@ pub fn prepare_resume(
             }
         }
 
-        if (trimmed.starts_with(";LAYER_CHANGE") || trimmed == ";LAYER:0") && cur_z == 0.0 {
+        if (trimmed.starts_with(";LAYER_CHANGE") || trimmed == ";LAYER:0") && !seen_first_layer {
+            seen_first_layer = true;
             min_x = f64::INFINITY;
             min_y = f64::INFINITY;
         }
@@ -596,7 +599,7 @@ mod tests {
         let mut f = File::create(&src).unwrap();
         writeln!(
             f,
-            "G90\nM83\nM140 S75\nM104 S230\nM106 S76\n;LAYER_CHANGE\n;Z:0.2\nG1 F3600\nG2 X50 Y50 I5 J0 E0.5\n;LAYER_CHANGE\n;Z:6.4\nG1 E-0.7\n;WIPE_START\nG1 X51 Y51\n;WIPE_END\nG1 X60 Y60 E0.2"
+            "G90\nM83\nM140 S75\nM104 S230\nM106 S76\nG1 X2 Y20 Z0.3 E5\nG1 X2 Y150 Z0.3 E10\n;LAYER_CHANGE\n;Z:0.2\nG1 F3600\nG2 X50 Y50 I5 J0 E0.5\n;LAYER_CHANGE\n;Z:6.4\nG1 E-0.7\n;WIPE_START\nG1 X51 Y51\n;WIPE_END\nG1 X60 Y60 E0.2"
         )
         .unwrap();
 
