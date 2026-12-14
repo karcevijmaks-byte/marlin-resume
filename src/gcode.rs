@@ -442,12 +442,14 @@ pub fn prepare_resume(
     let mut cut_idx = orig_start_idx;
 
     // Skip any leading wipe/retract sequence right after `;Z:...` so we don't wipe across the cooled part
+    let mut skipped_wipe = false;
     let mut probe_idx = cut_idx;
     let limit = (cut_idx + 40).min(all_lines.len());
     while probe_idx < limit {
         let t = all_lines[probe_idx].trim();
         if t.contains(";WIPE_END") {
             cut_idx = probe_idx + 1;
+            skipped_wipe = true;
             break;
         }
         if t.starts_with(";TYPE:") {
@@ -497,12 +499,22 @@ pub fn prepare_resume(
     let safe_bed_prime = resume_z <= 15.0 && !prime_corner_occupied;
 
     let prime_block = if safe_bed_prime {
+        // Two-pass purge line + dry wipe move to cleanly shear off any nozzle ooze in the corner
         format!(
             "G1 Z0.3 F600\n\
-             G1 X{:.2} Y{:.2} E3.5 F600\n\
-             G1 E-0.8 F2400\n",
+             G1 X{:.2} Y{:.2} E4.0 F600\n\
+             G1 X{:.2} Y{:.2} F3000\n\
+             G1 X{:.2} Y{:.2} E2.5 F600\n\
+             G1 E-0.8 F2400\n\
+             G1 X{:.2} Y{:.2} F6000\n",
             opts.prime_x,
             opts.prime_y + 50.0,
+            opts.prime_x + 0.6,
+            opts.prime_y + 50.0,
+            opts.prime_x + 0.6,
+            opts.prime_y + 5.0,
+            opts.prime_x + 0.6,
+            opts.prime_y,
         )
     } else {
         "G1 E3.0 F300\n\
@@ -511,10 +523,16 @@ pub fn prepare_resume(
     };
 
     // Travel at safe clearance height directly over (last_x, last_y), drop to exact resume_z,
-    // unretract the prime retract, restore extrusion mode + E position, and restore feedrate.
+    // unretract the prime retract (unless slicer's own unretract follows skipped wipe),
+    // restore extrusion mode + E position, and restore feedrate.
     let return_travel = match (last_x, last_y) {
         (Some(x), Some(y)) => format!("G0 X{x:.3} Y{y:.3} F3000\n"),
         _ => String::new(),
+    };
+    let unretract_cmd = if skipped_wipe {
+        String::new()
+    } else {
+        "G1 E0.8 F1800\n".to_string()
     };
     let restore_feedrate = format!("G1 F{:.0}\n", last_f.unwrap_or(2400.0));
     let extrusion_restore = if relative_extrusion {
@@ -544,7 +562,7 @@ pub fn prepare_resume(
          G1 Z{:.3} F1200\n\
          {return_travel}\
          G1 Z{:.3} F600\n\
-         G1 E0.8 F1800\n\
+         {unretract_cmd}\
          {extrusion_restore}\n\
          {restore_feedrate}",
         cut_idx + 1,

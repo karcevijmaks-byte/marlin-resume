@@ -328,6 +328,7 @@ pub fn stream_print(
     port_opt: Option<&str>,
     baud: u32,
     auto_recover: bool,
+    ignore_runout: bool,
 ) -> Result<(), String> {
     // Always keep reference to the original source G-code so multiple blackouts never nest `_autorecover`
     let original_path = gcode_path.to_path_buf();
@@ -345,6 +346,9 @@ pub fn stream_print(
     });
 
     let mut port = open_serial(&port_name, baud)?;
+    if ignore_runout {
+        let _ = send_command(&mut *port, "M412 S0", Duration::from_secs(5));
+    }
 
     loop {
         let total = cmds.len();
@@ -467,7 +471,12 @@ pub fn stream_print(
             },
         )?;
 
-        // Immediately restore bed heat from the original G-code before homing so part stays adhered
+        // Immediately disable Marlin SD PLR prompt (M413 S0), optionally ignore filament runout (M412 S0),
+        // and restore bed heat from the original G-code before homing so part stays adhered
+        let _ = send_command(&mut *new_port, "M413 S0", Duration::from_secs(5));
+        if ignore_runout {
+            let _ = send_command(&mut *new_port, "M412 S0", Duration::from_secs(5));
+        }
         let bed_cmd = format!("M140 S{:.0}", res.bed_temp);
         let _ = send_command(&mut *new_port, &bed_cmd, Duration::from_secs(5));
         eprintln!(

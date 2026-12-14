@@ -53,6 +53,9 @@ enum Commands {
         /// Disable automatic power-loss wait & resume if USB disconnects
         #[arg(long)]
         no_auto_recover: bool,
+        /// Disable Marlin filament runout sensor (M412 S0) to prevent unattended "Continue" prompts
+        #[arg(long)]
+        ignore_runout: bool,
     },
     /// Generate a resumed G-code from a given Z height or saved state (and optionally start printing)
     Resume {
@@ -71,6 +74,9 @@ enum Commands {
         /// Disable automatic power-loss wait & resume if USB disconnects
         #[arg(long)]
         no_auto_recover: bool,
+        /// Disable Marlin filament runout sensor (M412 S0) to prevent unattended "Continue" prompts
+        #[arg(long)]
+        ignore_runout: bool,
         #[arg(short, long)]
         port: Option<String>,
         #[arg(short, long, default_value_t = 115200)]
@@ -225,9 +231,10 @@ fn run(cli: Cli) -> Result<(), String> {
             port,
             baud,
             no_auto_recover,
+            ignore_runout,
         } => {
             reexec_with_inhibit_if_needed();
-            stream_print(&file, port.as_deref(), baud, !no_auto_recover)?;
+            stream_print(&file, port.as_deref(), baud, !no_auto_recover, ignore_runout)?;
         }
         Commands::Resume {
             file,
@@ -237,6 +244,7 @@ fn run(cli: Cli) -> Result<(), String> {
             out,
             dry_run,
             no_auto_recover,
+            ignore_runout,
             port,
             baud,
         } => {
@@ -278,7 +286,7 @@ fn run(cli: Cli) -> Result<(), String> {
 
             if !dry_run {
                 reexec_with_inhibit_if_needed();
-                stream_print(&out_path, port.as_deref(), baud, !no_auto_recover)?;
+                stream_print(&out_path, port.as_deref(), baud, !no_auto_recover, ignore_runout)?;
             }
         }
         Commands::HeatBed { temp, port, baud } => {
