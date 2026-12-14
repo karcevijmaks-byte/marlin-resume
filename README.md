@@ -60,5 +60,12 @@ Tools exposed over MCP:
 - `gcode_inspect` — bounding box, layers, temps, solid XY probe point
 - `gcode_prepare_resume` — generate a safe resumed `.gcode` from `target_z` or `from_line`
 
+## Roadmap
+- **`v0.1.0` (Marlin USB & Auto-Recover):** live hardware verification, demo video, stable release.
+- **`v0.2.0` (Multi-Firmware USB & SD Card):**
+  - Auto-detect firmware via `M115` (Marlin, Prusa Buddy, Repetier, Smoothieware, RepRapFirmware) and adapt firmware-specific commands (`M413`, `M876`, `M108`).
+  - Headless SD-card resume using `M23` / `M26` / `M24` (byte-offset resume without screen prompts).
+- **`v0.3.0` (Klipper / Moonraker):** optional HTTP backend (`--moonraker`) alongside USB serial.
+
 ## License
 MIT — Created by Maksym Korchevyi.
