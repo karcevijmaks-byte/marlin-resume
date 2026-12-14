@@ -54,7 +54,7 @@ enum Commands {
         #[arg(long)]
         no_auto_recover: bool,
         /// Disable Marlin filament runout sensor (M412 S0) to prevent unattended "Continue" prompts
-        #[arg(long)]
+        #[arg(short = 'f', long = "force", visible_alias = "ignore-runout")]
         ignore_runout: bool,
     },
     /// Generate a resumed G-code from a given Z height or saved state (and optionally start printing)
@@ -75,7 +75,7 @@ enum Commands {
         #[arg(long)]
         no_auto_recover: bool,
         /// Disable Marlin filament runout sensor (M412 S0) to prevent unattended "Continue" prompts
-        #[arg(long)]
+        #[arg(short = 'f', long = "force", visible_alias = "ignore-runout")]
         ignore_runout: bool,
         #[arg(short, long)]
         port: Option<String>,
