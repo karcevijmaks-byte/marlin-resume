@@ -1,4 +1,4 @@
-use crate::gcode::strip_comment;
+use crate::gcode::{inspect_gcode, prepare_resume, strip_comment, ResumeOptions};
 use serde::{Deserialize, Serialize};
 use serialport::{SerialPort, SerialPortType};
 use std::fs::File;
@@ -72,7 +72,9 @@ pub fn list_ports() -> Vec<PortInfo> {
             let (kind, description) = match p.port_type {
                 SerialPortType::UsbPort(u) => (
                     "USB".to_string(),
-                    u.product.or(u.manufacturer).or_else(|| Some(format!("{:04x}:{:04x}", u.vid, u.pid))),
+                    u.product
+                        .or(u.manufacturer)
+                        .or_else(|| Some(format!("{:04x}:{:04x}", u.vid, u.pid))),
                 ),
                 SerialPortType::PciPort => ("PCI".to_string(), None),
                 SerialPortType::BluetoothPort => ("Bluetooth".to_string(), None),
@@ -98,7 +100,7 @@ pub fn resolve_port(explicit: Option<&str>) -> Result<String, String> {
     if let Some(p) = ports.iter().find(|p| p.kind == "USB") {
         return Ok(p.name.clone());
     }
-    if std::path::Path::new("/dev/ttyUSB0").exists() {
+    if Path::new("/dev/ttyUSB0").exists() {
         return Ok("/dev/ttyUSB0".to_string());
     }
     Err("No USB serial printer found. Connect the printer or pass --port <PORT>.".to_string())
@@ -110,11 +112,9 @@ pub fn open_serial(port_name: &str, baud: u32) -> Result<Box<dyn SerialPort>, St
         .open()
         .map_err(|e| format!("Failed to open {port_name} at {baud} baud: {e}"))?;
 
-    // Avoid toggling DTR if supported so we don't reset an active controller unnecessarily
     let _ = port.write_data_terminal_ready(false);
     std::thread::sleep(Duration::from_millis(1200));
 
-    // Drain any startup/banner lines
     let mut buf = [0u8; 512];
     while let Ok(n) = port.read(&mut buf) {
         if n == 0 {
@@ -206,12 +206,11 @@ pub fn list_sd_files(port_opt: Option<&str>, baud: u32) -> Result<Vec<String>, S
         .collect())
 }
 
-pub fn stream_print(gcode_path: &Path, port_opt: Option<&str>, baud: u32) -> Result<(), String> {
-    let port_name = resolve_port(port_opt)?;
+fn load_commands(gcode_path: &Path) -> Result<Vec<(usize, f64, String)>, String> {
     let file = File::open(gcode_path).map_err(|e| format!("Cannot open {}: {e}", gcode_path.display()))?;
     let reader = BufReader::new(file);
 
-    let mut cmds: Vec<(usize, f64, String)> = Vec::new();
+    let mut cmds = Vec::new();
     let mut cur_z = 0.0f64;
     for (idx, line_res) in reader.lines().enumerate() {
         let line_no = idx + 1;
@@ -227,7 +226,73 @@ pub fn stream_print(gcode_path: &Path, port_opt: Option<&str>, baud: u32) -> Res
             cmds.push((line_no, cur_z, cmd.to_string()));
         }
     }
+    Ok(cmds)
+}
 
+/// Wait for the printer to come back online after a power loss, pinging every 3 seconds.
+fn wait_for_reconnect(
+    port_opt: Option<&str>,
+    baud: u32,
+    running: &AtomicBool,
+) -> Result<(String, Box<dyn SerialPort>), String> {
+    eprintln!("Waiting for printer to come back online (pinging USB every 3s)...");
+    while running.load(Ordering::SeqCst) {
+        if let Ok(port_name) = resolve_port(port_opt) {
+            if let Ok(mut ser) = open_serial(&port_name, baud) {
+                if send_command(&mut *ser, "M105", Duration::from_secs(3)).is_ok() {
+                    eprintln!("Printer is back online on {port_name}!");
+                    return Ok((port_name, ser));
+                }
+            }
+        }
+        for _ in 0..30 {
+            if !running.load(Ordering::SeqCst) {
+                return Err("Aborted while waiting for power recovery".to_string());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    Err("Aborted while waiting for power recovery".to_string())
+}
+
+fn send_recovery_homing(
+    ser: &mut dyn SerialPort,
+    original_gcode: &Path,
+    last_z: f64,
+) -> Result<(), String> {
+    // Always lift Z first so nozzle clears the printed part
+    send_command(ser, "G91", Duration::from_secs(10))?;
+    send_command(ser, "G1 Z10 F600", Duration::from_secs(30))?;
+    send_command(ser, "G90", Duration::from_secs(10))?;
+    send_command(ser, "G28 X Y", Duration::from_secs(60))?;
+
+    let summary = inspect_gcode(original_gcode, None).ok();
+    let corner_clear = summary
+        .as_ref()
+        .and_then(|s| s.bbox.as_ref())
+        .is_some_and(|b| b.min_x > 25.0 || b.min_y > 25.0);
+
+    // Safe Z homing in empty corner if part is low enough to clear the X gantry
+    if corner_clear && last_z <= 25.0 {
+        eprintln!("Corner is clear and Z={last_z:.2}mm <= 25mm: homing Z safely...");
+        send_command(ser, "G28 Z", Duration::from_secs(60))?;
+    } else {
+        let lifted_z = last_z + 10.0;
+        eprintln!("Part height {last_z:.2}mm: skipping G28 Z, syncing Z={lifted_z:.2}mm via G92.");
+        send_command(ser, &format!("G92 Z{lifted_z:.2}"), Duration::from_secs(10))?;
+    }
+    Ok(())
+}
+
+pub fn stream_print(
+    gcode_path: &Path,
+    port_opt: Option<&str>,
+    baud: u32,
+    auto_recover: bool,
+) -> Result<(), String> {
+    let mut active_path = gcode_path.to_path_buf();
+    let mut port_name = resolve_port(port_opt)?;
+    let mut cmds = load_commands(&active_path)?;
     if cmds.is_empty() {
         return Err("No G-code commands found in file.".to_string());
     }
@@ -239,61 +304,132 @@ pub fn stream_print(gcode_path: &Path, port_opt: Option<&str>, baud: u32) -> Res
     });
 
     let mut port = open_serial(&port_name, baud)?;
-    let total = cmds.len();
-    eprintln!(
-        "Streaming {} commands from {} to {} ({} baud)...",
-        total,
-        gcode_path.display(),
-        port_name,
-        baud
-    );
 
-    let start = Instant::now();
-    let mut last_log = Instant::now() - Duration::from_secs(20);
+    loop {
+        let total = cmds.len();
+        eprintln!(
+            "Streaming {} commands from {} to {} ({} baud, auto_recover={})...",
+            total,
+            active_path.display(),
+            port_name,
+            baud,
+            auto_recover
+        );
 
-    for (i, (line_no, z, cmd)) in cmds.iter().enumerate() {
-        if !running.load(Ordering::SeqCst) {
-            eprintln!("\nInterrupted! Cooling down and lifting Z+10mm...");
-            for stop_cmd in ["M104 S0", "M140 S0", "M107", "G91", "G1 Z10 F600", "G90"] {
-                let _ = send_command(&mut *port, stop_cmd, Duration::from_secs(5));
+        let start = Instant::now();
+        let mut last_log = Instant::now() - Duration::from_secs(20);
+        let mut last_ok_line = 1usize;
+        let mut last_ok_z = 0.0f64;
+        let mut lost_connection = false;
+
+        for (i, (line_no, z, cmd)) in cmds.iter().enumerate() {
+            if !running.load(Ordering::SeqCst) {
+                eprintln!("\nInterrupted! Cooling down and lifting Z+10mm...");
+                for stop_cmd in ["M104 S0", "M140 S0", "M107", "G91", "G1 Z10 F600", "G90"] {
+                    let _ = send_command(&mut *port, stop_cmd, Duration::from_secs(5));
+                }
+                return Err("Print aborted by user".to_string());
             }
-            return Err("Print aborted by user".to_string());
+
+            let timeout =
+                if cmd.starts_with("M109") || cmd.starts_with("M190") || cmd.starts_with("G28") {
+                    Duration::from_secs(600)
+                } else {
+                    Duration::from_secs(120)
+                };
+
+            if let Err(err) = send_command(&mut *port, cmd, timeout) {
+                if !auto_recover {
+                    return Err(err);
+                }
+                eprintln!("\nConnection/power lost at line {last_ok_line}, Z={last_ok_z:.2}mm: {err}");
+                save_state(&PrintState {
+                    file: active_path.display().to_string(),
+                    port: port_name.clone(),
+                    baud,
+                    current_line: last_ok_line,
+                    total_commands: total,
+                    current_z: last_ok_z,
+                    percent: (i as f64) * 100.0 / (total as f64),
+                    finished: false,
+                    updated_unix: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0),
+                });
+                lost_connection = true;
+                break;
+            }
+
+            last_ok_line = *line_no;
+            last_ok_z = *z;
+
+            let idx = i + 1;
+            let pct = (idx as f64) * 100.0 / (total as f64);
+            if last_log.elapsed() >= Duration::from_secs(10)
+                || idx == total
+                || cmd.starts_with("M109")
+                || cmd.starts_with("M190")
+            {
+                let mins = start.elapsed().as_secs() / 60;
+                eprintln!("{pct:5.1}% | Z={z:.2} | line {line_no} | {mins}m | {cmd}");
+                save_state(&PrintState {
+                    file: active_path.display().to_string(),
+                    port: port_name.clone(),
+                    baud,
+                    current_line: *line_no,
+                    total_commands: total,
+                    current_z: *z,
+                    percent: pct,
+                    finished: idx == total,
+                    updated_unix: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0),
+                });
+                last_log = Instant::now();
+            }
         }
 
-        let timeout = if cmd.starts_with("M109") || cmd.starts_with("M190") || cmd.starts_with("G28") {
-            Duration::from_secs(600)
-        } else {
-            Duration::from_secs(120)
-        };
-        send_command(&mut *port, cmd, timeout)?;
-
-        let idx = i + 1;
-        let pct = (idx as f64) * 100.0 / (total as f64);
-        if last_log.elapsed() >= Duration::from_secs(10)
-            || idx == total
-            || cmd.starts_with("M109")
-            || cmd.starts_with("M190")
-        {
-            let mins = start.elapsed().as_secs() / 60;
-            eprintln!("{pct:5.1}% | Z={z:.2} | line {line_no} | {mins}m | {cmd}");
-            save_state(&PrintState {
-                file: gcode_path.display().to_string(),
-                port: port_name.clone(),
-                baud,
-                current_line: *line_no,
-                total_commands: total,
-                current_z: *z,
-                percent: pct,
-                finished: idx == total,
-                updated_unix: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0),
-            });
-            last_log = Instant::now();
+        if !lost_connection {
+            eprintln!("Print finished successfully!");
+            return Ok(());
         }
+
+        // Wait for printer to come back online, heat bed immediately from G-code, home safely, and resume
+        drop(port);
+        let (new_port_name, mut new_port) = wait_for_reconnect(port_opt, baud, &running)?;
+        port_name = new_port_name;
+
+        let resume_out = active_path.with_file_name(format!(
+            "{}_autorecover.gcode",
+            active_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("print")
+        ));
+        let res = prepare_resume(
+            &active_path,
+            &resume_out,
+            &ResumeOptions {
+                target_z: Some(last_ok_z),
+                from_line: Some(last_ok_line),
+                ..Default::default()
+            },
+        )?;
+
+        // Immediately restore bed heat from the G-code before homing so part stays adhered
+        let bed_cmd = format!("M140 S{:.0}", res.bed_temp);
+        let _ = send_command(&mut *new_port, &bed_cmd, Duration::from_secs(5));
+        eprintln!(
+            "Auto-recovering from line {} (Z={:.2}mm, nozzle={:.0}°C, bed={:.0}°C)...",
+            res.start_line, res.resume_z, res.nozzle_temp, res.bed_temp
+        );
+
+        send_recovery_homing(&mut *new_port, &active_path, last_ok_z)?;
+
+        active_path = resume_out;
+        cmds = load_commands(&active_path)?;
+        port = new_port;
     }
-
-    eprintln!("Print finished successfully!");
-    Ok(())
 }

@@ -61,4 +61,4 @@ Tools exposed over MCP:
 - `gcode_prepare_resume` — generate a safe resumed `.gcode` from `target_z` or `from_line`
 
 ## License
-MIT — Created by Maksym.
+MIT — Created by Maksym Korchevyi.

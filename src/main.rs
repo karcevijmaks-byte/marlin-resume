@@ -50,6 +50,9 @@ enum Commands {
         port: Option<String>,
         #[arg(short, long, default_value_t = 115200)]
         baud: u32,
+        /// Disable automatic power-loss wait & resume if USB disconnects
+        #[arg(long)]
+        no_auto_recover: bool,
     },
     /// Generate a resumed G-code from a given Z height or saved state (and optionally start printing)
     Resume {
@@ -65,6 +68,9 @@ enum Commands {
         /// Only generate the resumed G-code without starting USB print
         #[arg(long)]
         dry_run: bool,
+        /// Disable automatic power-loss wait & resume if USB disconnects
+        #[arg(long)]
+        no_auto_recover: bool,
         #[arg(short, long)]
         port: Option<String>,
         #[arg(short, long, default_value_t = 115200)]
@@ -214,9 +220,14 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
         }
-        Commands::Print { file, port, baud } => {
+        Commands::Print {
+            file,
+            port,
+            baud,
+            no_auto_recover,
+        } => {
             reexec_with_inhibit_if_needed();
-            stream_print(&file, port.as_deref(), baud)?;
+            stream_print(&file, port.as_deref(), baud, !no_auto_recover)?;
         }
         Commands::Resume {
             file,
@@ -225,6 +236,7 @@ fn run(cli: Cli) -> Result<(), String> {
             from_state,
             out,
             dry_run,
+            no_auto_recover,
             port,
             baud,
         } => {
@@ -266,7 +278,7 @@ fn run(cli: Cli) -> Result<(), String> {
 
             if !dry_run {
                 reexec_with_inhibit_if_needed();
-                stream_print(&out_path, port.as_deref(), baud)?;
+                stream_print(&out_path, port.as_deref(), baud, !no_auto_recover)?;
             }
         }
         Commands::HeatBed { temp, port, baud } => {

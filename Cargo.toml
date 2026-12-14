@@ -2,7 +2,7 @@
 name = "marlin-resume"
 version = "0.1.0"
 edition = "2024"
-authors = ["Maksym <maksimka>"]
+authors = ["Maksym Korchevyi"]
 description = "Lightweight USB 3D-printer streamer, smart power-loss resume tool, and MCP server for Marlin printers"
 license = "MIT"
 keywords = ["3d-printing", "marlin", "gcode", "mcp", "cli"]
