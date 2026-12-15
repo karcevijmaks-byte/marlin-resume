@@ -1,0 +1,55 @@
+name: Printer Compatibility Report
+description: Report your test results on a Marlin (or other USB G-code) 3D printer so we can add it to the Tested Printers table.
+title: "[Printer]: "
+labels: ["compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing `marlin-resume`! Fill in the fields below so we can add your printer to the compatibility table in `README.md`.
+  - type: input
+    id: printer
+    attributes:
+      label: Printer Model
+      placeholder: "e.g. Creality Ender 3 V2 / Kingroon KP3S Pro"
+    validations:
+      required: true
+  - type: input
+    id: board_firmware
+    attributes:
+      label: Board & Firmware Version (from `marlin-resume status` / `M115`)
+      placeholder: "e.g. SKR Mini E3 v3 / Marlin 2.1.2"
+    validations:
+      required: true
+  - type: input
+    id: slicer
+    attributes:
+      label: Slicer & Material
+      placeholder: "e.g. OrcaSlicer 2.5 / PLA or PETG"
+    validations:
+      required: true
+  - type: dropdown
+    id: extrusion
+    attributes:
+      label: Extrusion Mode
+      options:
+        - M83 (Relative)
+        - M82 (Absolute)
+        - Not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: status
+    attributes:
+      label: Test Result
+      options:
+        - "Verified (Live Blackout Recovery worked)"
+        - "Partial (USB print worked, resume had issues)"
+        - "Failed"
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes / Logs (optional)
+      placeholder: "Any flags used (e.g. -f / --force), seam quality, or error output..."

@@ -82,9 +82,11 @@ Tools exposed over MCP:
 - `gcode_prepare_resume` — generate a safe resumed `.gcode` from `target_z` or `from_line`
 
 ## Tested Printers
-| Printer | Firmware | Slicer / Material | Status |
-| :--- | :--- | :--- | :--- |
-| Kingroon KP3S Pro | Marlin bugfix-2.1.x | OrcaSlicer / PETG | Verified (Live Blackout Test) |
+Tested `marlin-resume` on your printer? **[Submit a compatibility report](https://github.com/karcevijmaks-byte/marlin-resume/issues/new?template=printer-compatibility-report.yml)** to get your model added!
+
+| Printer | Board / Firmware | Slicer | Extrusion (M82/M83) | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| Kingroon KP3S Pro | MKS Robin Nano / Marlin bugfix-2.1.x | OrcaSlicer | M83 (Relative) | Verified (Live Blackout Test, PETG) |
 
 ## Roadmap
 - **`v0.1.0` (Released):** Marlin USB streaming, unattended blackout recovery, MCP server, live hardware verification.
