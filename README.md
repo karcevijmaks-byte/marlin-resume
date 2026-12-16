@@ -35,6 +35,11 @@ Watch real power-loss recovery on a Kingroon KP3S Pro (PETG 230°C / 75°C):
 - **Built-in MCP Server:** expose printer control & G-code inspection directly to AI agents.
 
 ## Install / Build
+
+### Prebuilt Binaries (No Rust Required)
+Download the latest release archive for **Windows (`.exe`)**, **Linux (`x86_64`)**, **Raspberry Pi (`linux-aarch64`)**, or **macOS (`aarch64`)** from **[GitHub Releases](https://github.com/karcevijmaks-byte/marlin-resume/releases)**.
+
+### Build from Source
 ```bash
 git clone https://github.com/karcevijmaks-byte/marlin-resume.git
 cd marlin-resume
