@@ -88,8 +88,11 @@ marlin-resume print model.gcode --port tcp://127.0.0.1:7777
 You can run `marlin-resume` directly on an old Android phone (acting as both print host and built-in battery UPS during blackouts):
 1. Connect the printer via a USB-OTG cable (or an OTG Y-splitter with charging).
 2. Start any free **USB-Serial to TCP bridge** app on Android (which uses Android's USB Host API without root) listening on e.g. `127.0.0.1:7777` at `115200` baud.
-3. In **Termux**, build with `pkg install rust git && cargo install --git https://github.com/karcevijmaks-byte/marlin-resume` and run:
+3. In **Termux**, install and add to PATH:
    ```bash
+   pkg install rust git
+   cargo install --git https://github.com/karcevijmaks-byte/marlin-resume
+   cp ~/.cargo/bin/marlin-resume $PREFIX/bin/
    marlin-resume print model.gcode --port tcp://127.0.0.1:7777 -f
    ```
 

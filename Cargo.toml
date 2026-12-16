@@ -1,6 +1,6 @@
 [package]
 name = "marlin-resume"
-version = "0.2.0-alpha.3"
+version = "0.2.0-alpha.4"
 edition = "2024"
 authors = ["Maksym Korchevyi"]
 description = "Lightweight USB 3D-printer streamer, smart power-loss resume tool, and MCP server for Marlin printers"

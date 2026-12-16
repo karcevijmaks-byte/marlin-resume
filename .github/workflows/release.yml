@@ -31,8 +31,11 @@ jobs:
             artifact: marlin-resume-macos-aarch64
             bin: marlin-resume
             archive: tar.gz
+            optional: true
 
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.optional == true }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
