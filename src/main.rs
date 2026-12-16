@@ -6,7 +6,7 @@ mod printer;
 use clap::{Parser, Subcommand};
 use gcode::{inspect_gcode, prepare_resume, ResumeOptions};
 use printer::{
-    get_status, list_ports, list_sd_files, load_state, open_serial, resolve_port, send_command,
+    get_status, list_ports, list_sd_files, load_state, open_and_probe, resolve_port, send_command,
     stream_print,
 };
 use std::path::PathBuf;
@@ -300,7 +300,7 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Commands::HeatBed { temp, port, baud } => {
             let port_name = resolve_port(port.as_deref())?;
-            let mut ser = open_serial(&port_name, baud)?;
+            let (_, mut ser) = open_and_probe(&port_name, baud, Duration::from_secs(8), None)?;
             let cmd = format!("M140 S{temp}");
             send_command(&mut *ser, &cmd, Duration::from_secs(5))?;
             if cli.json {
@@ -311,7 +311,7 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Commands::Cmd { gcode, port, baud } => {
             let port_name = resolve_port(port.as_deref())?;
-            let mut ser = open_serial(&port_name, baud)?;
+            let (_, mut ser) = open_and_probe(&port_name, baud, Duration::from_secs(8), None)?;
             let resp = send_command(&mut *ser, &gcode, Duration::from_secs(60))?;
             if cli.json {
                 println!(
