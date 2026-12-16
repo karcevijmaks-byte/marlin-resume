@@ -285,21 +285,21 @@ pub fn detect_firmware(port: &mut dyn SerialPort) -> FirmwareProfile {
     }
 }
 
-pub fn get_status(port_opt: Option<&str>, baud: u32) -> Result<PrinterStatus, String> {
-    let port_name = resolve_port(port_opt)?;
-    let (active_baud, mut port) =
-        open_and_probe(&port_name, baud, Duration::from_secs(6), None)?;
-
-    let m105 = send_command(&mut *port, "M105", Duration::from_secs(5))?;
-    let m114 = send_command(&mut *port, "M114", Duration::from_secs(5))?;
-    let m115 = send_command_inner(&mut *port, "M115", Duration::from_secs(5), false)?;
+pub fn get_status_on_port(
+    port: &mut dyn SerialPort,
+    port_name: &str,
+    active_baud: u32,
+) -> Result<PrinterStatus, String> {
+    let m105 = send_command(port, "M105", Duration::from_secs(5))?;
+    let m114 = send_command(port, "M114", Duration::from_secs(5))?;
+    let m115 = send_command_inner(port, "M115", Duration::from_secs(5), false)?;
 
     let raw_temps = m105.into_iter().find(|l| l.contains("T:") || l.contains("B:"));
     let raw_pos = m114.into_iter().find(|l| l.contains("X:") && l.contains("Z:"));
     let profile = FirmwareProfile::from_m115(&m115);
 
     Ok(PrinterStatus {
-        port: port_name,
+        port: port_name.to_string(),
         baud: active_baud,
         raw_temps,
         raw_pos,
@@ -309,14 +309,25 @@ pub fn get_status(port_opt: Option<&str>, baud: u32) -> Result<PrinterStatus, St
     })
 }
 
-pub fn list_sd_files(port_opt: Option<&str>, baud: u32) -> Result<Vec<String>, String> {
+pub fn get_status(port_opt: Option<&str>, baud: u32) -> Result<PrinterStatus, String> {
     let port_name = resolve_port(port_opt)?;
-    let (_, mut port) = open_and_probe(&port_name, baud, Duration::from_secs(6), None)?;
-    let resp = send_command(&mut *port, "M20", Duration::from_secs(10))?;
+    let (active_baud, mut port) =
+        open_and_probe(&port_name, baud, Duration::from_secs(6), None)?;
+    get_status_on_port(&mut *port, &port_name, active_baud)
+}
+
+pub fn list_sd_on_port(port: &mut dyn SerialPort) -> Result<Vec<String>, String> {
+    let resp = send_command(port, "M20", Duration::from_secs(10))?;
     Ok(resp
         .into_iter()
         .filter(|l| l != "Begin file list" && l != "End file list" && l != "ok")
         .collect())
+}
+
+pub fn list_sd_files(port_opt: Option<&str>, baud: u32) -> Result<Vec<String>, String> {
+    let port_name = resolve_port(port_opt)?;
+    let (_, mut port) = open_and_probe(&port_name, baud, Duration::from_secs(6), None)?;
+    list_sd_on_port(&mut *port)
 }
 
 /// Load executable G-code commands with `(orig_file_line, printing_z, cmd)`.

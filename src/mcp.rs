@@ -1,9 +1,57 @@
 use crate::gcode::{inspect_gcode, prepare_resume, ResumeOptions};
-use crate::printer::{get_status, list_sd_files, load_state, open_serial, resolve_port, send_command};
+use crate::printer::{
+    get_status_on_port, list_sd_on_port, load_state, open_and_probe, resolve_port, send_command,
+};
 use serde_json::{json, Value};
+use serialport::SerialPort;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::time::Duration;
+
+struct ActiveConn {
+    port_name: String,
+    baud: u32,
+    port: Box<dyn SerialPort>,
+}
+
+/// Persistent serial connection inside an MCP session so rapid commands don't reopen the port
+/// (eliminating the 1.2s delay per command and preventing DTR-reset reboots on Ender 3 boards).
+struct McpSession {
+    conn: Option<ActiveConn>,
+}
+
+impl McpSession {
+    fn new() -> Self {
+        Self { conn: None }
+    }
+
+    fn ensure_conn(
+        &mut self,
+        port_opt: Option<&str>,
+        requested_baud: u32,
+    ) -> Result<&mut ActiveConn, String> {
+        let target_port = resolve_port(port_opt)?;
+        let needs_open = match &self.conn {
+            Some(c) => c.port_name != target_port || (requested_baud != 115200 && c.baud != requested_baud),
+            None => true,
+        };
+        if needs_open {
+            self.conn = None;
+            let (active_baud, port) =
+                open_and_probe(&target_port, requested_baud, Duration::from_secs(8), None)?;
+            self.conn = Some(ActiveConn {
+                port_name: target_port,
+                baud: active_baud,
+                port,
+            });
+        }
+        Ok(self.conn.as_mut().unwrap())
+    }
+
+    fn drop_conn(&mut self) {
+        self.conn = None;
+    }
+}
 
 fn write_response(out: &mut impl Write, val: &Value) {
     if let Ok(s) = serde_json::to_string(val) {
@@ -27,34 +75,55 @@ fn tool_result_err(err: &str) -> Value {
     })
 }
 
-fn handle_tool_call(name: &str, args: &Value) -> Value {
+fn handle_tool_call(session: &mut McpSession, name: &str, args: &Value) -> Value {
     let baud = args.get("baud").and_then(|v| v.as_u64()).unwrap_or(115200) as u32;
     let port = args.get("port").and_then(|v| v.as_str());
 
     match name {
-        "printer_status" => match get_status(port, baud) {
-            Ok(status) => tool_result_ok(json!({
-                "status": status,
-                "saved_state": load_state()
-            })),
-            Err(e) => tool_result_err(&e),
-        },
+        "printer_status" => {
+            let res = session.ensure_conn(port, baud).and_then(|c| {
+                let pname = c.port_name.clone();
+                let b = c.baud;
+                get_status_on_port(&mut *c.port, &pname, b)
+            });
+            match res {
+                Ok(status) => tool_result_ok(json!({
+                    "status": status,
+                    "saved_state": load_state()
+                })),
+                Err(e) => {
+                    session.drop_conn();
+                    tool_result_err(&e)
+                }
+            }
+        }
         "printer_command" => {
             let Some(cmd) = args.get("gcode").and_then(|v| v.as_str()) else {
                 return tool_result_err("Missing required parameter: gcode");
             };
-            match resolve_port(port).and_then(|p| {
-                let mut ser = open_serial(&p, baud)?;
-                send_command(&mut *ser, cmd, Duration::from_secs(60))
-            }) {
+            let res = session
+                .ensure_conn(port, baud)
+                .and_then(|c| send_command(&mut *c.port, cmd, Duration::from_secs(60)));
+            match res {
                 Ok(lines) => tool_result_ok(json!({ "gcode": cmd, "response": lines })),
-                Err(e) => tool_result_err(&e),
+                Err(e) => {
+                    session.drop_conn();
+                    tool_result_err(&e)
+                }
             }
         }
-        "sd_list" => match list_sd_files(port, baud) {
-            Ok(files) => tool_result_ok(json!({ "files": files })),
-            Err(e) => tool_result_err(&e),
-        },
+        "sd_list" => {
+            let res = session
+                .ensure_conn(port, baud)
+                .and_then(|c| list_sd_on_port(&mut *c.port));
+            match res {
+                Ok(files) => tool_result_ok(json!({ "files": files })),
+                Err(e) => {
+                    session.drop_conn();
+                    tool_result_err(&e)
+                }
+            }
+        }
         "gcode_inspect" => {
             let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
                 return tool_result_err("Missing required parameter: path");
@@ -91,6 +160,7 @@ fn handle_tool_call(name: &str, args: &Value) -> Value {
 pub fn run_mcp_server() -> Result<(), String> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
+    let mut session = McpSession::new();
 
     for line_res in stdin.lock().lines() {
         let line = line_res.map_err(|e| format!("MCP stdin error: {e}"))?;
@@ -105,7 +175,6 @@ pub fn run_mcp_server() -> Result<(), String> {
         let id = req.get("id").cloned();
         let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
 
-        // Notifications have no `id` and expect no response
         let Some(req_id) = id else {
             continue;
         };
@@ -134,7 +203,7 @@ pub fn run_mcp_server() -> Result<(), String> {
                     },
                     {
                         "name": "printer_command",
-                        "description": "Send a single G-code command (e.g. 'M140 S75' or 'G28 X Y') to the Marlin printer and return its response.",
+                        "description": "Send a single G-code command (e.g. 'M140 S75' or 'G28 X Y') over the persistent MCP serial connection.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -190,7 +259,7 @@ pub fn run_mcp_server() -> Result<(), String> {
                 let params = req.get("params").cloned().unwrap_or(json!({}));
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                handle_tool_call(name, &args)
+                handle_tool_call(&mut session, name, &args)
             }
             _ => {
                 write_response(
