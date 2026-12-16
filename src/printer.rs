@@ -5,7 +5,8 @@ use crate::gcode::{
 use serde::{Deserialize, Serialize};
 use serialport::{SerialPort, SerialPortType};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -136,6 +137,38 @@ pub fn resolve_port(explicit: Option<&str>) -> Result<String, String> {
     Err("No USB serial printer found. Connect the printer or pass --port <PORT>.".to_string())
 }
 
+/// Unified transport supporting both USB serial ports and TCP-to-serial bridges (`tcp://host:port`,
+/// e.g. Android Termux + USB-Serial TCP bridge without root, ESP-link, or `ser2net`).
+pub enum Transport {
+    Serial(Box<dyn SerialPort>),
+    Tcp(TcpStream),
+}
+
+impl Read for Transport {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Transport::Serial(s) => s.read(buf),
+            Transport::Tcp(t) => t.read(buf),
+        }
+    }
+}
+
+impl Write for Transport {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Transport::Serial(s) => s.write(buf),
+            Transport::Tcp(t) => t.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Transport::Serial(s) => s.flush(),
+            Transport::Tcp(t) => t.flush(),
+        }
+    }
+}
+
 pub fn open_serial(port_name: &str, baud: u32) -> Result<Box<dyn SerialPort>, String> {
     let mut port = serialport::new(port_name, baud)
         .timeout(Duration::from_millis(200))
@@ -154,11 +187,27 @@ pub fn open_serial(port_name: &str, baud: u32) -> Result<Box<dyn SerialPort>, St
     Ok(port)
 }
 
-/// Probe an ALREADY-OPEN serial port with `M105` up to `max_wait`, without closing/reopening
-/// the port. This prevents infinite DTR-reset boot loops on older Ender 3 / Arduino boards
-/// that take 3-5 seconds to boot Marlin after port open.
+pub fn open_tcp(addr_str: &str) -> Result<TcpStream, String> {
+    let host_port = addr_str
+        .strip_prefix("tcp://")
+        .ok_or_else(|| format!("Invalid TCP port spec: {addr_str}"))?;
+    let sock_addr = host_port
+        .to_socket_addrs()
+        .map_err(|e| format!("Cannot resolve {host_port}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("No socket address resolved for {host_port}"))?;
+    let stream = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(4))
+        .map_err(|e| format!("Failed to connect to {addr_str}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
+/// Probe an ALREADY-OPEN transport with `M105` up to `max_wait`, without closing/reopening
+/// the connection. Prevents infinite DTR-reset boot loops on older Ender 3 / Arduino boards.
 pub fn probe_port_ready(
-    port: &mut dyn SerialPort,
+    port: &mut Transport,
     max_wait: Duration,
     running: Option<&AtomicBool>,
 ) -> bool {
@@ -179,14 +228,22 @@ pub fn probe_port_ready(
     false
 }
 
-/// Open a serial port and verify Marlin responds; if default 115200 is silent, automatically
-/// retries 250000 baud (used by mriscoc Professional Firmware & many SKR builds).
+/// Open a serial port OR a `tcp://host:port` bridge and verify Marlin responds;
+/// for serial ports at default 115200, automatically retries 250000 baud (mriscoc / SKR).
 pub fn open_and_probe(
     port_name: &str,
     preferred_baud: u32,
     boot_wait: Duration,
     running: Option<&AtomicBool>,
-) -> Result<(u32, Box<dyn SerialPort>), String> {
+) -> Result<(u32, Transport), String> {
+    if port_name.starts_with("tcp://") {
+        let mut tr = Transport::Tcp(open_tcp(port_name)?);
+        if probe_port_ready(&mut tr, boot_wait, running) {
+            return Ok((preferred_baud, tr));
+        }
+        return Err(format!("Printer over {port_name} did not respond to M105"));
+    }
+
     let candidates: Vec<u32> = if preferred_baud == 115200 {
         vec![115200, 250000]
     } else {
@@ -196,12 +253,13 @@ pub fn open_and_probe(
     let mut last_err = String::new();
     for baud in candidates {
         match open_serial(port_name, baud) {
-            Ok(mut ser) => {
-                if probe_port_ready(&mut *ser, boot_wait, running) {
+            Ok(ser) => {
+                let mut tr = Transport::Serial(ser);
+                if probe_port_ready(&mut tr, boot_wait, running) {
                     if baud != preferred_baud {
                         eprintln!("Auto-switched baud rate to {baud} on {port_name}.");
                     }
-                    return Ok((baud, ser));
+                    return Ok((baud, tr));
                 }
                 last_err = format!("Printer on {port_name} did not respond to M105 at {baud} baud");
             }
@@ -214,7 +272,7 @@ pub fn open_and_probe(
 }
 
 pub fn send_command(
-    port: &mut dyn SerialPort,
+    port: &mut Transport,
     cmd: &str,
     timeout: Duration,
 ) -> Result<Vec<String>, String> {
@@ -222,7 +280,7 @@ pub fn send_command(
 }
 
 fn send_command_inner(
-    port: &mut dyn SerialPort,
+    port: &mut Transport,
     cmd: &str,
     timeout: Duration,
     auto_confirm: bool,
@@ -270,7 +328,10 @@ fn send_command_inner(
                     return Ok(lines);
                 }
             }
-            Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(e) => return Err(format!("Serial read error on '{cmd}': {e}")),
@@ -278,7 +339,7 @@ fn send_command_inner(
     }
 }
 
-pub fn detect_firmware(port: &mut dyn SerialPort) -> FirmwareProfile {
+pub fn detect_firmware(port: &mut Transport) -> FirmwareProfile {
     match send_command_inner(port, "M115", Duration::from_secs(5), false) {
         Ok(lines) => FirmwareProfile::from_m115(&lines),
         Err(_) => FirmwareProfile::default(),
@@ -286,7 +347,7 @@ pub fn detect_firmware(port: &mut dyn SerialPort) -> FirmwareProfile {
 }
 
 pub fn get_status_on_port(
-    port: &mut dyn SerialPort,
+    port: &mut Transport,
     port_name: &str,
     active_baud: u32,
 ) -> Result<PrinterStatus, String> {
@@ -313,10 +374,10 @@ pub fn get_status(port_opt: Option<&str>, baud: u32) -> Result<PrinterStatus, St
     let port_name = resolve_port(port_opt)?;
     let (active_baud, mut port) =
         open_and_probe(&port_name, baud, Duration::from_secs(6), None)?;
-    get_status_on_port(&mut *port, &port_name, active_baud)
+    get_status_on_port(&mut port, &port_name, active_baud)
 }
 
-pub fn list_sd_on_port(port: &mut dyn SerialPort) -> Result<Vec<String>, String> {
+pub fn list_sd_on_port(port: &mut Transport) -> Result<Vec<String>, String> {
     let resp = send_command(port, "M20", Duration::from_secs(10))?;
     Ok(resp
         .into_iter()
@@ -327,7 +388,7 @@ pub fn list_sd_on_port(port: &mut dyn SerialPort) -> Result<Vec<String>, String>
 pub fn list_sd_files(port_opt: Option<&str>, baud: u32) -> Result<Vec<String>, String> {
     let port_name = resolve_port(port_opt)?;
     let (_, mut port) = open_and_probe(&port_name, baud, Duration::from_secs(6), None)?;
-    list_sd_on_port(&mut *port)
+    list_sd_on_port(&mut port)
 }
 
 /// Load executable G-code commands with `(orig_file_line, printing_z, cmd)`.
@@ -393,7 +454,7 @@ fn wait_for_reconnect(
     port_opt: Option<&str>,
     baud: u32,
     running: &AtomicBool,
-) -> Result<(String, u32, Box<dyn SerialPort>), String> {
+) -> Result<(String, u32, Transport), String> {
     eprintln!("Waiting for printer to come back online (DTR-safe reconnect)...");
     while running.load(Ordering::SeqCst) {
         if let Ok(port_name) = resolve_port(port_opt) {
@@ -418,7 +479,7 @@ fn wait_for_reconnect(
 }
 
 pub fn send_recovery_homing(
-    ser: &mut dyn SerialPort,
+    ser: &mut Transport,
     profile: &FirmwareProfile,
     original_gcode: &Path,
     last_z: f64,
@@ -480,7 +541,7 @@ pub fn stream_print(
 
     let (mut active_baud, mut port) =
         open_and_probe(&port_name, baud, Duration::from_secs(10), Some(&running))?;
-    let mut profile = detect_firmware(&mut *port);
+    let mut profile = detect_firmware(&mut port);
     eprintln!(
         "Detected firmware: {} (z_probe={}, autolevel={}, runout={}, emergency_parser={})",
         profile.kind,
@@ -495,10 +556,10 @@ pub fn stream_print(
         );
     }
     if profile.supports_marlin_plr {
-        let _ = send_command_inner(&mut *port, "M413 S0", Duration::from_secs(5), false);
+        let _ = send_command_inner(&mut port, "M413 S0", Duration::from_secs(5), false);
     }
     if ignore_runout && profile.supports_marlin_runout_toggle {
-        let _ = send_command_inner(&mut *port, "M412 S0", Duration::from_secs(5), false);
+        let _ = send_command_inner(&mut port, "M412 S0", Duration::from_secs(5), false);
     }
 
     loop {
@@ -521,7 +582,7 @@ pub fn stream_print(
             if !running.load(Ordering::SeqCst) {
                 eprintln!("\nInterrupted! Cooling down and lifting Z+10mm...");
                 for stop_cmd in ["M104 S0", "M140 S0", "M107", "G91", "G1 Z10 F600", "G90"] {
-                    let _ = send_command(&mut *port, stop_cmd, Duration::from_secs(5));
+                    let _ = send_command(&mut port, stop_cmd, Duration::from_secs(5));
                 }
                 return Err("Print aborted by user".to_string());
             }
@@ -534,7 +595,7 @@ pub fn stream_print(
                 };
 
             if let Err(err) = send_command_inner(
-                &mut *port,
+                &mut port,
                 cmd,
                 timeout,
                 profile.supports_marlin_prompt_ack,
@@ -627,21 +688,21 @@ pub fn stream_print(
             },
         )?;
 
-        profile = detect_firmware(&mut *new_port);
+        profile = detect_firmware(&mut new_port);
         if profile.supports_marlin_plr {
-            let _ = send_command_inner(&mut *new_port, "M413 S0", Duration::from_secs(5), false);
+            let _ = send_command_inner(&mut new_port, "M413 S0", Duration::from_secs(5), false);
         }
         if ignore_runout && profile.supports_marlin_runout_toggle {
-            let _ = send_command_inner(&mut *new_port, "M412 S0", Duration::from_secs(5), false);
+            let _ = send_command_inner(&mut new_port, "M412 S0", Duration::from_secs(5), false);
         }
         let bed_cmd = format!("M140 S{:.0}", res.bed_temp);
-        let _ = send_command_inner(&mut *new_port, &bed_cmd, Duration::from_secs(5), false);
+        let _ = send_command_inner(&mut new_port, &bed_cmd, Duration::from_secs(5), false);
         eprintln!(
             "Auto-recovering [{}] from original line {} (Z={:.2}mm, nozzle={:.0}°C, bed={:.0}°C)...",
             profile.kind, res.start_line, res.resume_z, res.nozzle_temp, res.bed_temp
         );
 
-        send_recovery_homing(&mut *new_port, &profile, &original_path, rec_z)?;
+        send_recovery_homing(&mut new_port, &profile, &original_path, rec_z)?;
 
         active_path = resume_out;
         cmds = load_commands(&active_path, res.preamble_lines, res.start_line, res.resume_z)?;
@@ -735,18 +796,20 @@ mod tests {
         let gcode = std::env::temp_dir().join("pty_test_ender3.gcode");
         std::fs::write(&gcode, "G90\nM83\n;LAYER_CHANGE\n;Z:0.2\nG1 X80 Y80 E1.0\n").unwrap();
 
-        let mut ser = serialport::new(&slave_path, 115200)
-            .timeout(Duration::from_millis(200))
-            .open()
-            .unwrap();
-        assert!(probe_port_ready(&mut *ser, Duration::from_secs(6), None));
+        let mut tr = Transport::Serial(
+            serialport::new(&slave_path, 115200)
+                .timeout(Duration::from_millis(200))
+                .open()
+                .unwrap(),
+        );
+        assert!(probe_port_ready(&mut tr, Duration::from_secs(6), None));
 
-        let profile = detect_firmware(&mut *ser);
+        let profile = detect_firmware(&mut tr);
         assert!(profile.has_z_probe);
         assert!(profile.has_autolevel);
 
-        send_recovery_homing(&mut *ser, &profile, &gcode, 5.0).unwrap();
-        drop(ser);
+        send_recovery_homing(&mut tr, &profile, &gcode, 5.0).unwrap();
+        drop(tr);
         let _ = handle.join();
         let _ = std::fs::remove_file(gcode);
 
@@ -771,13 +834,15 @@ mod tests {
         let gcode = std::env::temp_dir().join("pty_test_kp3s.gcode");
         std::fs::write(&gcode, "G90\nM83\n;LAYER_CHANGE\n;Z:0.2\nG1 X80 Y80 E1.0\n").unwrap();
 
-        let mut ser = serialport::new(&slave_path, 115200)
-            .timeout(Duration::from_millis(200))
-            .open()
-            .unwrap();
-        let profile = detect_firmware(&mut *ser);
-        send_recovery_homing(&mut *ser, &profile, &gcode, 6.2).unwrap();
-        drop(ser);
+        let mut tr = Transport::Serial(
+            serialport::new(&slave_path, 115200)
+                .timeout(Duration::from_millis(200))
+                .open()
+                .unwrap(),
+        );
+        let profile = detect_firmware(&mut tr);
+        send_recovery_homing(&mut tr, &profile, &gcode, 6.2).unwrap();
+        drop(tr);
         let _ = handle.join();
         let _ = std::fs::remove_file(gcode);
 
@@ -796,13 +861,15 @@ mod tests {
         let gcode = std::env::temp_dir().join("pty_test_repetier.gcode");
         std::fs::write(&gcode, "G90\nM83\n;LAYER_CHANGE\n;Z:0.2\nG1 X80 Y80 E1.0\n").unwrap();
 
-        let mut ser = serialport::new(&slave_path, 115200)
-            .timeout(Duration::from_millis(200))
-            .open()
-            .unwrap();
-        let profile = detect_firmware(&mut *ser);
-        send_recovery_homing(&mut *ser, &profile, &gcode, 4.0).unwrap();
-        drop(ser);
+        let mut tr = Transport::Serial(
+            serialport::new(&slave_path, 115200)
+                .timeout(Duration::from_millis(200))
+                .open()
+                .unwrap(),
+        );
+        let profile = detect_firmware(&mut tr);
+        send_recovery_homing(&mut tr, &profile, &gcode, 4.0).unwrap();
+        drop(tr);
         let _ = handle.join();
         let _ = std::fs::remove_file(gcode);
 
@@ -811,5 +878,60 @@ mod tests {
         assert!(!sent.contains(&"G28 Z".to_string()), "Unknown/Repetier must fail-closed!");
         assert!(sent.contains(&"G92 Z14.00".to_string()));
         assert!(!sent.contains(&"M420 S1".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod tcp_tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    #[test]
+    fn test_tcp_bridge_transport() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            while let Ok(n) = reader.read_line(&mut line) {
+                if n == 0 {
+                    break;
+                }
+                let cmd = line.trim().to_string();
+                line.clear();
+                match cmd.as_str() {
+                    "M105" => {
+                        let _ = writeln!(writer, "ok T:230.0 /230.0 B:75.0 /75.0");
+                    }
+                    "M114" => {
+                        let _ = writeln!(writer, "X:10.00 Y:20.00 Z:5.00 E:0.00");
+                        let _ = writeln!(writer, "ok");
+                    }
+                    "M115" => {
+                        let _ = writeln!(writer, "FIRMWARE_NAME:Marlin 2.1.x MACHINE_TYPE:KP3S Pro");
+                        let _ = writeln!(writer, "Cap:Z_PROBE:0");
+                        let _ = writeln!(writer, "ok");
+                    }
+                    _ => {
+                        let _ = writeln!(writer, "ok");
+                    }
+                }
+                let _ = writer.flush();
+            }
+        });
+
+        let tcp_url = format!("tcp://{addr}");
+        let (_, mut tr) = open_and_probe(&tcp_url, 115200, Duration::from_secs(4), None).unwrap();
+        let status = get_status_on_port(&mut tr, &tcp_url, 115200).unwrap();
+        assert_eq!(status.port, tcp_url);
+        assert!(status.profile.explicit_no_z_probe);
+        assert!(status.raw_temps.unwrap().contains("T:230.0"));
+
+        drop(tr);
+        let _ = server.join();
     }
 }

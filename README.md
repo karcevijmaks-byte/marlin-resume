@@ -78,7 +78,20 @@ marlin-resume resume model.gcode --from-state
 
 # Machine-readable JSON output for scripts & AI agents
 marlin-resume --json status
+
+# Print or control over TCP-to-serial bridge (Android Termux without root, ESP-link, ser2net)
+marlin-resume status --port tcp://127.0.0.1:7777
+marlin-resume print model.gcode --port tcp://127.0.0.1:7777
 ```
+
+## Android (Termux, No Root Required)
+You can run `marlin-resume` directly on an old Android phone (acting as both print host and built-in battery UPS during blackouts):
+1. Connect the printer via a USB-OTG cable (or an OTG Y-splitter with charging).
+2. Start any free **USB-Serial to TCP bridge** app on Android (which uses Android's USB Host API without root) listening on e.g. `127.0.0.1:7777` at `115200` baud.
+3. In **Termux**, build with `pkg install rust git && cargo install --git https://github.com/karcevijmaks-byte/marlin-resume` and run:
+   ```bash
+   marlin-resume print model.gcode --port tcp://127.0.0.1:7777 -f
+   ```
 
 ## MCP Server (for AI Agents)
 Run as a stdio MCP server:

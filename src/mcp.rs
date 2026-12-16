@@ -1,9 +1,9 @@
 use crate::gcode::{inspect_gcode, prepare_resume, ResumeOptions};
 use crate::printer::{
     get_status_on_port, list_sd_on_port, load_state, open_and_probe, resolve_port, send_command,
+    Transport,
 };
 use serde_json::{json, Value};
-use serialport::SerialPort;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -11,7 +11,7 @@ use std::time::Duration;
 struct ActiveConn {
     port_name: String,
     baud: u32,
-    port: Box<dyn SerialPort>,
+    port: Transport,
 }
 
 /// Persistent serial connection inside an MCP session so rapid commands don't reopen the port
@@ -84,7 +84,7 @@ fn handle_tool_call(session: &mut McpSession, name: &str, args: &Value) -> Value
             let res = session.ensure_conn(port, baud).and_then(|c| {
                 let pname = c.port_name.clone();
                 let b = c.baud;
-                get_status_on_port(&mut *c.port, &pname, b)
+                get_status_on_port(&mut c.port, &pname, b)
             });
             match res {
                 Ok(status) => tool_result_ok(json!({
@@ -103,7 +103,7 @@ fn handle_tool_call(session: &mut McpSession, name: &str, args: &Value) -> Value
             };
             let res = session
                 .ensure_conn(port, baud)
-                .and_then(|c| send_command(&mut *c.port, cmd, Duration::from_secs(60)));
+                .and_then(|c| send_command(&mut c.port, cmd, Duration::from_secs(60)));
             match res {
                 Ok(lines) => tool_result_ok(json!({ "gcode": cmd, "response": lines })),
                 Err(e) => {
@@ -115,7 +115,7 @@ fn handle_tool_call(session: &mut McpSession, name: &str, args: &Value) -> Value
         "sd_list" => {
             let res = session
                 .ensure_conn(port, baud)
-                .and_then(|c| list_sd_on_port(&mut *c.port));
+                .and_then(|c| list_sd_on_port(&mut c.port));
             match res {
                 Ok(files) => tool_result_ok(json!({ "files": files })),
                 Err(e) => {

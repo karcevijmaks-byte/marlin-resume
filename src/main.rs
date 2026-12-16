@@ -302,7 +302,7 @@ fn run(cli: Cli) -> Result<(), String> {
             let port_name = resolve_port(port.as_deref())?;
             let (_, mut ser) = open_and_probe(&port_name, baud, Duration::from_secs(8), None)?;
             let cmd = format!("M140 S{temp}");
-            send_command(&mut *ser, &cmd, Duration::from_secs(5))?;
+            send_command(&mut ser, &cmd, Duration::from_secs(5))?;
             if cli.json {
                 println!("{}", serde_json::json!({ "ok": true, "bed_temp": temp }));
             } else {
@@ -312,7 +312,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Cmd { gcode, port, baud } => {
             let port_name = resolve_port(port.as_deref())?;
             let (_, mut ser) = open_and_probe(&port_name, baud, Duration::from_secs(8), None)?;
-            let resp = send_command(&mut *ser, &gcode, Duration::from_secs(60))?;
+            let resp = send_command(&mut ser, &gcode, Duration::from_secs(60))?;
             if cli.json {
                 println!(
                     "{}",
