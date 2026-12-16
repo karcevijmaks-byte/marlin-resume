@@ -144,6 +144,12 @@ pub enum Transport {
     Tcp(TcpStream),
 }
 
+impl Transport {
+    pub fn is_tcp(&self) -> bool {
+        matches!(self, Transport::Tcp(_))
+    }
+}
+
 impl Read for Transport {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
@@ -303,6 +309,11 @@ fn send_command_inner(
         let mut resp = String::new();
         match reader.read_line(&mut resp) {
             Ok(0) => {
+                if reader.get_ref().is_tcp() {
+                    return Err(format!(
+                        "TCP bridge closed connection while waiting for 'ok' on '{cmd}'"
+                    ));
+                }
                 std::thread::sleep(Duration::from_millis(5));
             }
             Ok(_) => {
@@ -932,6 +943,31 @@ mod tcp_tests {
         assert!(status.raw_temps.unwrap().contains("T:230.0"));
 
         drop(tr);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn test_tcp_eof_detects_disconnect_immediately() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            // Read one command then drop socket immediately (simulates blackout killing USB bridge)
+            let _ = reader.read_line(&mut line);
+        });
+
+        let tcp_url = format!("tcp://{addr}");
+        let mut tr = Transport::Tcp(open_tcp(&tcp_url).unwrap());
+        let t0 = Instant::now();
+        let res = send_command(&mut tr, "G1 X10 Y10", Duration::from_secs(60));
+        assert!(res.is_err());
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "TCP EOF must fail immediately, not wait for 60s timeout!"
+        );
         let _ = server.join();
     }
 }

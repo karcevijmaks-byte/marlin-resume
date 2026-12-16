@@ -110,6 +110,34 @@ enum Commands {
     Mcp,
 }
 
+struct TermuxWakeLock {
+    active: bool,
+}
+
+impl TermuxWakeLock {
+    fn acquire_if_termux() -> Self {
+        let is_termux = cfg!(target_os = "android") || std::env::var_os("TERMUX_VERSION").is_some();
+        if !is_termux {
+            return Self { active: false };
+        }
+        let ok = std::process::Command::new("termux-wake-lock")
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            eprintln!("Acquired Android wake lock (termux-wake-lock) so screen-off won't pause printing.");
+        }
+        Self { active: ok }
+    }
+}
+
+impl Drop for TermuxWakeLock {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::process::Command::new("termux-wake-unlock").status();
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn reexec_with_inhibit_if_needed() {
     if std::env::var_os("MARLIN_RESUME_INHIBITED").is_some() {
@@ -243,6 +271,7 @@ fn run(cli: Cli) -> Result<(), String> {
             ignore_runout,
         } => {
             reexec_with_inhibit_if_needed();
+            let _wake_lock = TermuxWakeLock::acquire_if_termux();
             stream_print(&file, port.as_deref(), baud, !no_auto_recover, ignore_runout)?;
         }
         Commands::Resume {
@@ -295,6 +324,7 @@ fn run(cli: Cli) -> Result<(), String> {
 
             if !dry_run {
                 reexec_with_inhibit_if_needed();
+                let _wake_lock = TermuxWakeLock::acquire_if_termux();
                 stream_print(&out_path, port.as_deref(), baud, !no_auto_recover, ignore_runout)?;
             }
         }
