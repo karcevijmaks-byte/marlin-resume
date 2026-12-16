@@ -49,7 +49,8 @@ impl Default for ResumeOptions {
             nozzle_temp: None,
             bed_temp: None,
             prime_x: 5.0,
-            prime_y: 5.0,
+            // Start purge at Y=20mm to clear glass bed binder clips on Ender 3 / V2
+            prime_y: 20.0,
         }
     }
 }
@@ -494,8 +495,8 @@ pub fn prepare_resume(
     let nozzle = opts.nozzle_temp.unwrap_or(active_nozzle);
     let bed = opts.bed_temp.unwrap_or(active_bed);
 
-    // Only drop to Z=0.3 for a bed prime line if the part is low (<=15mm) AND doesn't occupy the prime corner
-    let prime_corner_occupied = min_x < (opts.prime_x + 15.0) && min_y < (opts.prime_y + 60.0);
+    // Only drop to Z=0.3 for a bed prime line if the part is low (<=15mm) AND doesn't occupy the prime strip
+    let prime_corner_occupied = min_x < (opts.prime_x + 15.0) && min_y < (opts.prime_y + 55.0);
     let safe_bed_prime = resume_z <= 15.0 && !prime_corner_occupied;
 
     let prime_block = if safe_bed_prime {

@@ -235,10 +235,11 @@ dependencies = [
 
 [[package]]
 name = "marlin-resume"
-version = "0.2.0-alpha.1"
+version = "0.2.0-alpha.2"
 dependencies = [
  "clap",
  "ctrlc",
+ "libc",
  "serde",
  "serde_json",
  "serialport",

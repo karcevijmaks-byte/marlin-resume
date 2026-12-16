@@ -25,7 +25,12 @@ Watch real power-loss recovery on a Kingroon KP3S Pro (PETG 230°C / 75°C):
 - **Clean Corner Purge & Seam Precision:** two-pass purge line + dry wipe move in the corner (`Z=0.3` only when safe; air-prime for tall/corner parts), then travels at `Z+3` directly over `(last_x, last_y)`, drops to exact `resume_z`, and restores feedrate (`last_f`).
 - **Full Slicer Compatibility:** native support for OrcaSlicer / PrusaSlicer / SuperSlicer / Bambu Studio (`;Z:`, `;WIPE_END`, `G2`/`G3` arcs, `M83`) + fallback support for Cura / Simplify3D (`M82` absolute extrusion via `G92 E<last_e>`, Z-hop & `G91` end-gcode filtering).
 - **Multi-Blackout Safe:** always tracks line numbers against the original `.gcode` file (no nested `_autorecover` files).
-- **Firmware Auto-Detection & BLTouch Safety (`v0.2.0-alpha.1`):** automatically parses `M115` to identify Marlin, Prusa Buddy, Repetier, RepRapFirmware, and Smoothieware, gates Marlin-specific commands (`M413`, `M412`, `M876`/`M108`), warns when a runout sensor lacks `EMERGENCY_PARSER`, and blocks `G28 Z` on Z-probe printers.
+- **Firmware Auto-Detection, Ender 3 & BLTouch Safety (`v0.2.0-alpha.2`):**
+  - Parses `M115` (Marlin, Prusa Buddy, Repetier, RepRapFirmware, Smoothieware) with **fail-closed `G28 Z`** (only runs `G28 Z` when firmware explicitly reports `Marlin` + `Cap:Z_PROBE:0`; all Z-probe/BLTouch/CR-Touch/unknown firmwares sync safely via `G92 Z`).
+  - Automatically restores saved bed mesh (**`M420 S1`**) after `G28 X Y` on auto-leveling printers (Ender 3 V2 / S1 / Neo).
+  - Corner purge starts at **`Y=20..70 mm`** to avoid hitting glass-bed binder clips on Ender 3 / V2.
+  - **DTR-safe reconnect** (holds serial port open up to 10s so older Ender 3 / Arduino boards don't get stuck in a reboot loop), plus **`/dev/ttyACM*`** (SKR Mini E3) and automatic **`115200` → `250000` baud** fallback (mriscoc Professional Firmware).
+  - Includes a built-in **Linux PTY virtual printer emulator** in `cargo test` to simulate Ender 3 V2 BLTouch slow-boot, KP3S Pro, and unknown firmwares without hardware.
 - **SSH / Headless Friendly:** prevents Linux sleep via `systemd-inhibit`, auto-confirms Marlin screen prompts (`M876 S0` / `M108`), disables SD PLR prompts (`M413 S0`), and supports `-f` / `--force` (`M412 S0`) for printers whose filament runout sensor blocks unattended restarts.
 - **Built-in MCP Server:** expose printer control & G-code inspection directly to AI agents.
 

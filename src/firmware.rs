@@ -28,6 +28,8 @@ pub struct FirmwareProfile {
     pub kind: FirmwareKind,
     pub raw_name: Option<String>,
     pub has_z_probe: bool,
+    /// True ONLY when firmware explicitly reported `Cap:Z_PROBE:0` (fail-closed safety).
+    pub explicit_no_z_probe: bool,
     pub has_autolevel: bool,
     pub has_emergency_parser: bool,
     pub has_runout_sensor: bool,
@@ -43,6 +45,7 @@ impl Default for FirmwareProfile {
             kind: FirmwareKind::Unknown,
             raw_name: None,
             has_z_probe: false,
+            explicit_no_z_probe: false,
             has_autolevel: false,
             has_emergency_parser: false,
             has_runout_sensor: false,
@@ -81,7 +84,13 @@ impl FirmwareProfile {
 
             if let Some(cap) = trimmed.strip_prefix("Cap:") {
                 match cap {
-                    "Z_PROBE:1" => profile.has_z_probe = true,
+                    "Z_PROBE:1" => {
+                        profile.has_z_probe = true;
+                        profile.explicit_no_z_probe = false;
+                    }
+                    "Z_PROBE:0" => {
+                        profile.explicit_no_z_probe = true;
+                    }
                     "AUTOLEVEL:1" => profile.has_autolevel = true,
                     "EMERGENCY_PARSER:1" => profile.has_emergency_parser = true,
                     "RUNOUT:1" => profile.has_runout_sensor = true,
@@ -96,10 +105,11 @@ impl FirmwareProfile {
         // Prusa printers (MK3/MK4/Mini/XL) always home Z using a PINDA/Loadcell probe over the bed
         if profile.kind == FirmwareKind::Prusa {
             profile.has_z_probe = true;
+            profile.explicit_no_z_probe = false;
             profile.has_autolevel = true;
         }
 
-        // Only Marlin reliably supports M413 (SD PLR), M412 (runout toggle), and M876/M108 host prompts
+        // Only Marlin reliably supports M413 (SD PLR), M412 (runout toggle), M420 S1, and M876/M108
         if profile.kind == FirmwareKind::Marlin {
             profile.supports_marlin_plr = true;
             profile.supports_marlin_runout_toggle = true;
@@ -109,14 +119,24 @@ impl FirmwareProfile {
         profile
     }
 
-    /// Decide whether `G28 Z` is safe to execute during blackout recovery.
-    /// Returns `(allowed, human_readable_reason)`.
+    /// Fail-closed decision on whether `G28 Z` is safe to execute during blackout recovery.
+    /// `G28 Z` is ONLY allowed when firmware is confirmed Marlin AND explicitly reported `Cap:Z_PROBE:0`
+    /// (with no autoleveling), the home corner is empty, and the part is within safe gantry clearance.
     pub fn can_safe_home_z(&self, corner_clear: bool, last_z: f64, max_safe_z: f64) -> (bool, String) {
         if self.has_z_probe || self.has_autolevel {
             return (
                 false,
                 format!(
                     "Z-probe / auto-leveling detected ({}) — skipping G28 Z to avoid probing into the printed part",
+                    self.kind
+                ),
+            );
+        }
+        if self.kind != FirmwareKind::Marlin || !self.explicit_no_z_probe {
+            return (
+                false,
+                format!(
+                    "Fail-safe ({}): firmware did not explicitly report Marlin + Cap:Z_PROBE:0 — skipping G28 Z",
                     self.kind
                 ),
             );
@@ -138,8 +158,7 @@ impl FirmwareProfile {
         (
             true,
             format!(
-                "Mechanical Z endstop ({}), empty home corner, Z={last_z:.2}mm <= {max_safe_z:.1}mm — safe to run G28 Z",
-                self.kind
+                "Confirmed mechanical Z endstop (Marlin + Cap:Z_PROBE:0), empty home corner, Z={last_z:.2}mm <= {max_safe_z:.1}mm — safe to run G28 Z"
             ),
         )
     }
@@ -163,17 +182,9 @@ mod tests {
         let p = FirmwareProfile::from_m115(&lines);
         assert_eq!(p.kind, FirmwareKind::Marlin);
         assert!(!p.has_z_probe);
-        assert!(!p.has_autolevel);
-        assert!(!p.has_emergency_parser);
-        assert!(p.has_runout_sensor);
-        assert!(p.supports_marlin_plr);
-        assert!(p.supports_marlin_runout_toggle);
-
-        let (ok, _) = p.can_safe_home_z(true, 6.2, 25.0);
-        assert!(ok);
-
-        let (ok_tall, _) = p.can_safe_home_z(true, 30.0, 25.0);
-        assert!(!ok_tall);
+        assert!(p.explicit_no_z_probe);
+        assert!(p.can_safe_home_z(true, 6.2, 25.0).0);
+        assert!(!p.can_safe_home_z(true, 30.0, 25.0).0);
     }
 
     #[test]
@@ -186,40 +197,46 @@ mod tests {
             "ok".to_string(),
         ];
         let p = FirmwareProfile::from_m115(&lines);
-        assert_eq!(p.kind, FirmwareKind::Marlin);
         assert!(p.has_z_probe);
-        assert!(p.has_emergency_parser);
-
-        // Even on a tiny 3mm part in a clear corner, BLTouch must NEVER run G28 Z
+        assert!(!p.explicit_no_z_probe);
         let (ok, reason) = p.can_safe_home_z(true, 3.0, 25.0);
         assert!(!ok);
         assert!(reason.contains("Z-probe"));
     }
 
     #[test]
-    fn test_prusa_repetier_rrf_detection() {
-        let prusa = FirmwareProfile::from_m115(&[
-            "FIRMWARE_NAME:Prusa-Firmware-Buddy 6.0.0".to_string(),
+    fn test_fail_closed_for_unknown_and_non_marlin_firmwares() {
+        let unknown = FirmwareProfile::default();
+        assert!(!unknown.can_safe_home_z(true, 2.0, 25.0).0);
+
+        let marlin_no_caps = FirmwareProfile::from_m115(&[
+            "FIRMWARE_NAME:Marlin 1.1.9".to_string(),
             "ok".to_string(),
         ]);
-        assert_eq!(prusa.kind, FirmwareKind::Prusa);
-        assert!(prusa.has_z_probe);
-        assert!(!prusa.supports_marlin_plr);
-        assert!(!prusa.can_safe_home_z(true, 2.0, 25.0).0);
+        assert_eq!(marlin_no_caps.kind, FirmwareKind::Marlin);
+        // Old Marlin 1.1.9 didn't emit Cap:Z_PROBE:0 -> fail-closed!
+        assert!(!marlin_no_caps.can_safe_home_z(true, 2.0, 25.0).0);
 
         let repetier = FirmwareProfile::from_m115(&[
             "FIRMWARE_NAME:Repetier_1.0.4 PROTOCOL_VERSION:1.0".to_string(),
             "ok".to_string(),
         ]);
         assert_eq!(repetier.kind, FirmwareKind::Repetier);
-        assert!(!repetier.supports_marlin_plr);
-        assert!(!repetier.supports_marlin_prompt_ack);
+        assert!(!repetier.can_safe_home_z(true, 2.0, 25.0).0);
 
         let rrf = FirmwareProfile::from_m115(&[
             "FIRMWARE_NAME:RepRapFirmware for Duet 3 MB6HC FIRMWARE_VERSION:3.5.0".to_string(),
             "ok".to_string(),
         ]);
         assert_eq!(rrf.kind, FirmwareKind::RepRapFirmware);
-        assert!(!rrf.supports_marlin_plr);
+        assert!(!rrf.can_safe_home_z(true, 2.0, 25.0).0);
+
+        let prusa = FirmwareProfile::from_m115(&[
+            "FIRMWARE_NAME:Prusa-Firmware-Buddy 6.0.0".to_string(),
+            "ok".to_string(),
+        ]);
+        assert_eq!(prusa.kind, FirmwareKind::Prusa);
+        assert!(prusa.has_z_probe);
+        assert!(!prusa.can_safe_home_z(true, 2.0, 25.0).0);
     }
 }

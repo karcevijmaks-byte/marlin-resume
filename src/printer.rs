@@ -97,6 +97,16 @@ pub fn list_ports() -> Vec<PortInfo> {
         .collect()
 }
 
+fn looks_like_modem(desc: &Option<String>) -> bool {
+    let Some(d) = desc else {
+        return false;
+    };
+    let l = d.to_lowercase();
+    l.contains("modem") || l.contains("wwan") || l.contains("ericsson") || l.contains("n5321")
+}
+
+/// Resolve USB serial port: prefers `/dev/ttyUSB*` (CH340/CP210x/FTDI), then non-modem
+/// `/dev/ttyACM*` (SKR Mini E3 / STM32 / Arduino), then any other USB serial port.
 pub fn resolve_port(explicit: Option<&str>) -> Result<String, String> {
     if let Some(p) = explicit {
         return Ok(p.to_string());
@@ -105,11 +115,23 @@ pub fn resolve_port(explicit: Option<&str>) -> Result<String, String> {
     if let Some(p) = ports.iter().find(|p| p.name.contains("ttyUSB")) {
         return Ok(p.name.clone());
     }
-    if let Some(p) = ports.iter().find(|p| p.kind == "USB") {
+    if let Some(p) = ports
+        .iter()
+        .find(|p| p.name.contains("ttyACM") && !looks_like_modem(&p.description))
+    {
+        return Ok(p.name.clone());
+    }
+    if let Some(p) = ports
+        .iter()
+        .find(|p| p.kind == "USB" && !looks_like_modem(&p.description))
+    {
         return Ok(p.name.clone());
     }
     if Path::new("/dev/ttyUSB0").exists() {
         return Ok("/dev/ttyUSB0".to_string());
+    }
+    if Path::new("/dev/ttyACM0").exists() {
+        return Ok("/dev/ttyACM0".to_string());
     }
     Err("No USB serial printer found. Connect the printer or pass --port <PORT>.".to_string())
 }
@@ -130,6 +152,65 @@ pub fn open_serial(port_name: &str, baud: u32) -> Result<Box<dyn SerialPort>, St
         }
     }
     Ok(port)
+}
+
+/// Probe an ALREADY-OPEN serial port with `M105` up to `max_wait`, without closing/reopening
+/// the port. This prevents infinite DTR-reset boot loops on older Ender 3 / Arduino boards
+/// that take 3-5 seconds to boot Marlin after port open.
+pub fn probe_port_ready(
+    port: &mut dyn SerialPort,
+    max_wait: Duration,
+    running: Option<&AtomicBool>,
+) -> bool {
+    let deadline = Instant::now() + max_wait;
+    while Instant::now() < deadline {
+        if let Some(r) = running {
+            if !r.load(Ordering::SeqCst) {
+                return false;
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let attempt_timeout = remaining.min(Duration::from_millis(2000));
+        if send_command_inner(port, "M105", attempt_timeout, false).is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    false
+}
+
+/// Open a serial port and verify Marlin responds; if default 115200 is silent, automatically
+/// retries 250000 baud (used by mriscoc Professional Firmware & many SKR builds).
+pub fn open_and_probe(
+    port_name: &str,
+    preferred_baud: u32,
+    boot_wait: Duration,
+    running: Option<&AtomicBool>,
+) -> Result<(u32, Box<dyn SerialPort>), String> {
+    let candidates: Vec<u32> = if preferred_baud == 115200 {
+        vec![115200, 250000]
+    } else {
+        vec![preferred_baud]
+    };
+
+    let mut last_err = String::new();
+    for baud in candidates {
+        match open_serial(port_name, baud) {
+            Ok(mut ser) => {
+                if probe_port_ready(&mut *ser, boot_wait, running) {
+                    if baud != preferred_baud {
+                        eprintln!("Auto-switched baud rate to {baud} on {port_name}.");
+                    }
+                    return Ok((baud, ser));
+                }
+                last_err = format!("Printer on {port_name} did not respond to M105 at {baud} baud");
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+    Err(last_err)
 }
 
 pub fn send_command(
@@ -206,7 +287,8 @@ pub fn detect_firmware(port: &mut dyn SerialPort) -> FirmwareProfile {
 
 pub fn get_status(port_opt: Option<&str>, baud: u32) -> Result<PrinterStatus, String> {
     let port_name = resolve_port(port_opt)?;
-    let mut port = open_serial(&port_name, baud)?;
+    let (active_baud, mut port) =
+        open_and_probe(&port_name, baud, Duration::from_secs(6), None)?;
 
     let m105 = send_command(&mut *port, "M105", Duration::from_secs(5))?;
     let m114 = send_command(&mut *port, "M114", Duration::from_secs(5))?;
@@ -218,7 +300,7 @@ pub fn get_status(port_opt: Option<&str>, baud: u32) -> Result<PrinterStatus, St
 
     Ok(PrinterStatus {
         port: port_name,
-        baud,
+        baud: active_baud,
         raw_temps,
         raw_pos,
         firmware: profile.raw_name.clone(),
@@ -229,7 +311,7 @@ pub fn get_status(port_opt: Option<&str>, baud: u32) -> Result<PrinterStatus, St
 
 pub fn list_sd_files(port_opt: Option<&str>, baud: u32) -> Result<Vec<String>, String> {
     let port_name = resolve_port(port_opt)?;
-    let mut port = open_serial(&port_name, baud)?;
+    let (_, mut port) = open_and_probe(&port_name, baud, Duration::from_secs(6), None)?;
     let resp = send_command(&mut *port, "M20", Duration::from_secs(10))?;
     Ok(resp
         .into_iter()
@@ -293,20 +375,25 @@ fn load_commands(
     Ok(cmds)
 }
 
-/// Wait for the printer to come back online after a power loss, pinging every 3 seconds.
+/// Wait for the printer to come back online after a power loss.
+/// Once a port opens, keeps it open for up to 10s so DTR-reset boards (older Ender 3 / Arduino)
+/// can finish booting Marlin without being stuck in a reboot loop.
 fn wait_for_reconnect(
     port_opt: Option<&str>,
     baud: u32,
     running: &AtomicBool,
-) -> Result<(String, Box<dyn SerialPort>), String> {
-    eprintln!("Waiting for printer to come back online (pinging USB every 3s)...");
+) -> Result<(String, u32, Box<dyn SerialPort>), String> {
+    eprintln!("Waiting for printer to come back online (DTR-safe reconnect)...");
     while running.load(Ordering::SeqCst) {
         if let Ok(port_name) = resolve_port(port_opt) {
-            if let Ok(mut ser) = open_serial(&port_name, baud) {
-                if send_command(&mut *ser, "M105", Duration::from_secs(3)).is_ok() {
-                    eprintln!("Printer is back online on {port_name}!");
-                    return Ok((port_name, ser));
-                }
+            if let Ok((active_baud, ser)) = open_and_probe(
+                &port_name,
+                baud,
+                Duration::from_secs(10),
+                Some(running),
+            ) {
+                eprintln!("Printer is back online on {port_name} ({active_baud} baud)!");
+                return Ok((port_name, active_baud, ser));
             }
         }
         for _ in 0..30 {
@@ -319,17 +406,18 @@ fn wait_for_reconnect(
     Err("Aborted while waiting for power recovery".to_string())
 }
 
-fn send_recovery_homing(
+pub fn send_recovery_homing(
     ser: &mut dyn SerialPort,
     profile: &FirmwareProfile,
     original_gcode: &Path,
     last_z: f64,
 ) -> Result<(), String> {
+    let ack = profile.supports_marlin_prompt_ack;
     // Always lift Z first so nozzle clears the printed part
-    send_command_inner(ser, "G91", Duration::from_secs(10), profile.supports_marlin_prompt_ack)?;
-    send_command_inner(ser, "G1 Z10 F600", Duration::from_secs(30), profile.supports_marlin_prompt_ack)?;
-    send_command_inner(ser, "G90", Duration::from_secs(10), profile.supports_marlin_prompt_ack)?;
-    send_command_inner(ser, "G28 X Y", Duration::from_secs(60), profile.supports_marlin_prompt_ack)?;
+    send_command_inner(ser, "G91", Duration::from_secs(10), ack)?;
+    send_command_inner(ser, "G1 Z10 F600", Duration::from_secs(30), ack)?;
+    send_command_inner(ser, "G90", Duration::from_secs(10), ack)?;
+    send_command_inner(ser, "G28 X Y", Duration::from_secs(60), ack)?;
 
     let summary = inspect_gcode(original_gcode, None).ok();
     let corner_clear = summary
@@ -340,17 +428,20 @@ fn send_recovery_homing(
     let (allow_z_home, reason) = profile.can_safe_home_z(corner_clear, last_z, 25.0);
     if allow_z_home {
         eprintln!("{reason}");
-        send_command_inner(ser, "G28 Z", Duration::from_secs(60), profile.supports_marlin_prompt_ack)?;
+        send_command_inner(ser, "G28 Z", Duration::from_secs(60), ack)?;
     } else {
         let lifted_z = last_z + 10.0;
         eprintln!("{reason}; syncing Z={lifted_z:.2}mm via G92.");
-        send_command_inner(
-            ser,
-            &format!("G92 Z{lifted_z:.2}"),
-            Duration::from_secs(10),
-            profile.supports_marlin_prompt_ack,
-        )?;
+        send_command_inner(ser, &format!("G92 Z{lifted_z:.2}"), Duration::from_secs(10), ack)?;
     }
+
+    // Stock Marlin (especially Creality / Ender 3) disables saved bed mesh after any G28.
+    // Re-enable stored mesh bed leveling without re-probing!
+    if profile.has_autolevel && profile.supports_marlin_plr {
+        eprintln!("Re-enabling saved bed leveling mesh (M420 S1) after G28.");
+        let _ = send_command_inner(ser, "M420 S1", Duration::from_secs(10), ack);
+    }
+
     Ok(())
 }
 
@@ -376,18 +467,22 @@ pub fn stream_print(
         r_clone.store(false, Ordering::SeqCst);
     });
 
-    let mut port = open_serial(&port_name, baud)?;
+    let (mut active_baud, mut port) =
+        open_and_probe(&port_name, baud, Duration::from_secs(10), Some(&running))?;
     let mut profile = detect_firmware(&mut *port);
     eprintln!(
-        "Detected firmware: {} (z_probe={}, runout={}, emergency_parser={})",
-        profile.kind, profile.has_z_probe, profile.has_runout_sensor, profile.has_emergency_parser
+        "Detected firmware: {} (z_probe={}, autolevel={}, runout={}, emergency_parser={})",
+        profile.kind,
+        profile.has_z_probe,
+        profile.has_autolevel,
+        profile.has_runout_sensor,
+        profile.has_emergency_parser
     );
     if profile.has_runout_sensor && !profile.has_emergency_parser && !ignore_runout {
         eprintln!(
             "Tip: Runout sensor detected with EMERGENCY_PARSER=0. Pass -f/--force for unattended printing."
         );
     }
-    // Disable Marlin's native SD Power Loss Recovery prompt while streaming over USB
     if profile.supports_marlin_plr {
         let _ = send_command_inner(&mut *port, "M413 S0", Duration::from_secs(5), false);
     }
@@ -402,7 +497,7 @@ pub fn stream_print(
             total,
             active_path.display(),
             port_name,
-            baud,
+            active_baud,
             auto_recover
         );
 
@@ -436,7 +531,6 @@ pub fn stream_print(
                 if !auto_recover {
                     return Err(err);
                 }
-                // Rewind by MARLIN_BUFFER_REWIND commands to compensate for Marlin's ~16-move planner queue
                 let rewind_idx = last_ok_idx.saturating_sub(MARLIN_BUFFER_REWIND);
                 let (rec_line, rec_z, _) = &cmds[rewind_idx];
                 eprintln!(
@@ -445,7 +539,7 @@ pub fn stream_print(
                 save_state(&PrintState {
                     file: original_path.display().to_string(),
                     port: port_name.clone(),
-                    baud,
+                    baud: active_baud,
                     current_line: *rec_line,
                     total_commands: total,
                     current_z: *rec_z,
@@ -475,7 +569,7 @@ pub fn stream_print(
                 save_state(&PrintState {
                     file: original_path.display().to_string(),
                     port: port_name.clone(),
-                    baud,
+                    baud: active_baud,
                     current_line: *orig_line,
                     total_commands: total,
                     current_z: *z,
@@ -499,10 +593,11 @@ pub fn stream_print(
         let rec_line = *rec_line;
         let rec_z = *rec_z;
 
-        // Wait for printer to come back online, heat bed immediately from original G-code, home safely, and resume
         drop(port);
-        let (new_port_name, mut new_port) = wait_for_reconnect(port_opt, baud, &running)?;
+        let (new_port_name, new_baud, mut new_port) =
+            wait_for_reconnect(port_opt, active_baud, &running)?;
         port_name = new_port_name;
+        active_baud = new_baud;
 
         let resume_out = original_path.with_file_name(format!(
             "{}_autorecover.gcode",
@@ -521,8 +616,6 @@ pub fn stream_print(
             },
         )?;
 
-        // Re-detect firmware after reboot, disable Marlin SD PLR prompt (M413 S0) if supported,
-        // optionally ignore filament runout (M412 S0), and restore bed heat before homing
         profile = detect_firmware(&mut *new_port);
         if profile.supports_marlin_plr {
             let _ = send_command_inner(&mut *new_port, "M413 S0", Duration::from_secs(5), false);
@@ -542,5 +635,170 @@ pub fn stream_print(
         active_path = resume_out;
         cmds = load_commands(&active_path, res.preamble_lines, res.start_line, res.resume_z)?;
         port = new_port;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::ffi::CStr;
+    use std::io::Write;
+    use std::os::unix::io::FromRawFd;
+    use std::sync::Mutex;
+
+    /// Create a Linux PTY pair `(master_file, slave_path)` so tests can run real serialport I/O
+    /// against virtual emulated 3D printers (Ender 3 V2 BLTouch, KP3S Pro, Repetier, etc.).
+    fn create_pty() -> (File, String) {
+        unsafe {
+            let mfd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            assert!(mfd >= 0, "posix_openpt failed");
+            assert_eq!(libc::grantpt(mfd), 0);
+            assert_eq!(libc::unlockpt(mfd), 0);
+            let name_ptr = libc::ptsname(mfd);
+            assert!(!name_ptr.is_null());
+            let slave_path = CStr::from_ptr(name_ptr).to_string_lossy().into_owned();
+
+            // Put master into raw mode so echoed commands don't confuse Marlin response parsing
+            let mut tio: libc::termios = std::mem::zeroed();
+            libc::tcgetattr(mfd, &mut tio);
+            libc::cfmakeraw(&mut tio);
+            libc::tcsetattr(mfd, libc::TCSANOW, &tio);
+
+            (File::from_raw_fd(mfd), slave_path)
+        }
+    }
+
+    fn spawn_virtual_printer(
+        master: File,
+        m115_response: Vec<String>,
+        boot_delay: Duration,
+    ) -> (Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log_clone = Arc::clone(&log);
+
+        let handle = std::thread::spawn(move || {
+            if !boot_delay.is_zero() {
+                std::thread::sleep(boot_delay);
+            }
+            let mut writer = master.try_clone().unwrap();
+            let mut reader = BufReader::new(master);
+            let mut line = String::new();
+            while let Ok(n) = reader.read_line(&mut line) {
+                if n == 0 {
+                    break;
+                }
+                let cmd = line.trim().to_string();
+                line.clear();
+                if cmd.is_empty() {
+                    continue;
+                }
+                log_clone.lock().unwrap().push(cmd.clone());
+                if cmd == "M115" {
+                    for resp in &m115_response {
+                        let _ = writeln!(writer, "{resp}");
+                    }
+                    let _ = writeln!(writer, "ok");
+                } else if cmd == "M105" {
+                    let _ = writeln!(writer, "ok T:210.0 /210.0 B:60.0 /60.0");
+                } else {
+                    let _ = writeln!(writer, "ok");
+                }
+                let _ = writer.flush();
+            }
+        });
+        (log, handle)
+    }
+
+    #[test]
+    fn test_virtual_ender3_v2_bltouch_slow_boot_and_m420() {
+        let (master, slave_path) = create_pty();
+        let m115 = vec![
+            "FIRMWARE_NAME:Marlin 2.1.2.1 (mriscoc) MACHINE_TYPE:Ender-3 V2".to_string(),
+            "Cap:AUTOLEVEL:1".to_string(),
+            "Cap:Z_PROBE:1".to_string(),
+            "Cap:EMERGENCY_PARSER:1".to_string(),
+        ];
+        // Simulate 2.5s cold-boot delay (DTR reset)
+        let (cmd_log, handle) = spawn_virtual_printer(master, m115, Duration::from_millis(2500));
+
+        let gcode = std::env::temp_dir().join("pty_test_ender3.gcode");
+        std::fs::write(&gcode, "G90\nM83\n;LAYER_CHANGE\n;Z:0.2\nG1 X80 Y80 E1.0\n").unwrap();
+
+        let mut ser = serialport::new(&slave_path, 115200)
+            .timeout(Duration::from_millis(200))
+            .open()
+            .unwrap();
+        assert!(probe_port_ready(&mut *ser, Duration::from_secs(6), None));
+
+        let profile = detect_firmware(&mut *ser);
+        assert!(profile.has_z_probe);
+        assert!(profile.has_autolevel);
+
+        send_recovery_homing(&mut *ser, &profile, &gcode, 5.0).unwrap();
+        drop(ser);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(gcode);
+
+        let sent = cmd_log.lock().unwrap();
+        assert!(sent.contains(&"G28 X Y".to_string()));
+        assert!(!sent.contains(&"G28 Z".to_string()), "BLTouch must NEVER run G28 Z!");
+        assert!(sent.contains(&"G92 Z15.00".to_string()));
+        assert!(sent.contains(&"M420 S1".to_string()), "Must re-enable bed mesh after G28!");
+    }
+
+    #[test]
+    fn test_virtual_kp3s_pro_safe_z_homing_no_m420() {
+        let (master, slave_path) = create_pty();
+        let m115 = vec![
+            "FIRMWARE_NAME:Marlin bugfix-2.1.x MACHINE_TYPE:KP3S Pro".to_string(),
+            "Cap:AUTOLEVEL:0".to_string(),
+            "Cap:Z_PROBE:0".to_string(),
+            "Cap:RUNOUT:1".to_string(),
+        ];
+        let (cmd_log, handle) = spawn_virtual_printer(master, m115, Duration::ZERO);
+
+        let gcode = std::env::temp_dir().join("pty_test_kp3s.gcode");
+        std::fs::write(&gcode, "G90\nM83\n;LAYER_CHANGE\n;Z:0.2\nG1 X80 Y80 E1.0\n").unwrap();
+
+        let mut ser = serialport::new(&slave_path, 115200)
+            .timeout(Duration::from_millis(200))
+            .open()
+            .unwrap();
+        let profile = detect_firmware(&mut *ser);
+        send_recovery_homing(&mut *ser, &profile, &gcode, 6.2).unwrap();
+        drop(ser);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(gcode);
+
+        let sent = cmd_log.lock().unwrap();
+        assert!(sent.contains(&"G28 X Y".to_string()));
+        assert!(sent.contains(&"G28 Z".to_string()));
+        assert!(!sent.contains(&"M420 S1".to_string()));
+    }
+
+    #[test]
+    fn test_virtual_unknown_firmware_fail_closed() {
+        let (master, slave_path) = create_pty();
+        let m115 = vec!["FIRMWARE_NAME:Repetier_1.0.4".to_string()];
+        let (cmd_log, handle) = spawn_virtual_printer(master, m115, Duration::ZERO);
+
+        let gcode = std::env::temp_dir().join("pty_test_repetier.gcode");
+        std::fs::write(&gcode, "G90\nM83\n;LAYER_CHANGE\n;Z:0.2\nG1 X80 Y80 E1.0\n").unwrap();
+
+        let mut ser = serialport::new(&slave_path, 115200)
+            .timeout(Duration::from_millis(200))
+            .open()
+            .unwrap();
+        let profile = detect_firmware(&mut *ser);
+        send_recovery_homing(&mut *ser, &profile, &gcode, 4.0).unwrap();
+        drop(ser);
+        let _ = handle.join();
+        let _ = std::fs::remove_file(gcode);
+
+        let sent = cmd_log.lock().unwrap();
+        assert!(sent.contains(&"G28 X Y".to_string()));
+        assert!(!sent.contains(&"G28 Z".to_string()), "Unknown/Repetier must fail-closed!");
+        assert!(sent.contains(&"G92 Z14.00".to_string()));
+        assert!(!sent.contains(&"M420 S1".to_string()));
     }
 }
