@@ -1,3 +1,4 @@
+use crate::firmware::FirmwareProfile;
 use crate::gcode::{
     inspect_gcode, is_motion_cmd, parse_param, prepare_resume, strip_comment, ResumeOptions,
 };
@@ -29,6 +30,7 @@ pub struct PrinterStatus {
     pub raw_pos: Option<String>,
     pub firmware: Option<String>,
     pub has_z_probe: Option<bool>,
+    pub profile: FirmwareProfile,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,29 +197,33 @@ fn send_command_inner(
     }
 }
 
+pub fn detect_firmware(port: &mut dyn SerialPort) -> FirmwareProfile {
+    match send_command_inner(port, "M115", Duration::from_secs(5), false) {
+        Ok(lines) => FirmwareProfile::from_m115(&lines),
+        Err(_) => FirmwareProfile::default(),
+    }
+}
+
 pub fn get_status(port_opt: Option<&str>, baud: u32) -> Result<PrinterStatus, String> {
     let port_name = resolve_port(port_opt)?;
     let mut port = open_serial(&port_name, baud)?;
 
     let m105 = send_command(&mut *port, "M105", Duration::from_secs(5))?;
     let m114 = send_command(&mut *port, "M114", Duration::from_secs(5))?;
-    let m115 = send_command(&mut *port, "M115", Duration::from_secs(5))?;
+    let m115 = send_command_inner(&mut *port, "M115", Duration::from_secs(5), false)?;
 
     let raw_temps = m105.into_iter().find(|l| l.contains("T:") || l.contains("B:"));
     let raw_pos = m114.into_iter().find(|l| l.contains("X:") && l.contains("Z:"));
-    let firmware = m115.iter().find(|l| l.contains("FIRMWARE_NAME")).cloned();
-    let has_z_probe = m115
-        .iter()
-        .find(|l| l.contains("Z_PROBE:"))
-        .map(|l| l.ends_with(":1"));
+    let profile = FirmwareProfile::from_m115(&m115);
 
     Ok(PrinterStatus {
         port: port_name,
         baud,
         raw_temps,
         raw_pos,
-        firmware,
-        has_z_probe,
+        firmware: profile.raw_name.clone(),
+        has_z_probe: Some(profile.has_z_probe),
+        profile,
     })
 }
 
@@ -315,14 +321,15 @@ fn wait_for_reconnect(
 
 fn send_recovery_homing(
     ser: &mut dyn SerialPort,
+    profile: &FirmwareProfile,
     original_gcode: &Path,
     last_z: f64,
 ) -> Result<(), String> {
     // Always lift Z first so nozzle clears the printed part
-    send_command(ser, "G91", Duration::from_secs(10))?;
-    send_command(ser, "G1 Z10 F600", Duration::from_secs(30))?;
-    send_command(ser, "G90", Duration::from_secs(10))?;
-    send_command(ser, "G28 X Y", Duration::from_secs(60))?;
+    send_command_inner(ser, "G91", Duration::from_secs(10), profile.supports_marlin_prompt_ack)?;
+    send_command_inner(ser, "G1 Z10 F600", Duration::from_secs(30), profile.supports_marlin_prompt_ack)?;
+    send_command_inner(ser, "G90", Duration::from_secs(10), profile.supports_marlin_prompt_ack)?;
+    send_command_inner(ser, "G28 X Y", Duration::from_secs(60), profile.supports_marlin_prompt_ack)?;
 
     let summary = inspect_gcode(original_gcode, None).ok();
     let corner_clear = summary
@@ -330,14 +337,19 @@ fn send_recovery_homing(
         .and_then(|s| s.bbox.as_ref())
         .is_some_and(|b| b.min_x > 25.0 || b.min_y > 25.0);
 
-    // Safe Z homing in empty corner if part is low enough to clear the X gantry
-    if corner_clear && last_z <= 25.0 {
-        eprintln!("Corner is clear and Z={last_z:.2}mm <= 25mm: homing Z safely...");
-        send_command(ser, "G28 Z", Duration::from_secs(60))?;
+    let (allow_z_home, reason) = profile.can_safe_home_z(corner_clear, last_z, 25.0);
+    if allow_z_home {
+        eprintln!("{reason}");
+        send_command_inner(ser, "G28 Z", Duration::from_secs(60), profile.supports_marlin_prompt_ack)?;
     } else {
         let lifted_z = last_z + 10.0;
-        eprintln!("Part height {last_z:.2}mm: skipping G28 Z, syncing Z={lifted_z:.2}mm via G92.");
-        send_command(ser, &format!("G92 Z{lifted_z:.2}"), Duration::from_secs(10))?;
+        eprintln!("{reason}; syncing Z={lifted_z:.2}mm via G92.");
+        send_command_inner(
+            ser,
+            &format!("G92 Z{lifted_z:.2}"),
+            Duration::from_secs(10),
+            profile.supports_marlin_prompt_ack,
+        )?;
     }
     Ok(())
 }
@@ -365,10 +377,22 @@ pub fn stream_print(
     });
 
     let mut port = open_serial(&port_name, baud)?;
+    let mut profile = detect_firmware(&mut *port);
+    eprintln!(
+        "Detected firmware: {} (z_probe={}, runout={}, emergency_parser={})",
+        profile.kind, profile.has_z_probe, profile.has_runout_sensor, profile.has_emergency_parser
+    );
+    if profile.has_runout_sensor && !profile.has_emergency_parser && !ignore_runout {
+        eprintln!(
+            "Tip: Runout sensor detected with EMERGENCY_PARSER=0. Pass -f/--force for unattended printing."
+        );
+    }
     // Disable Marlin's native SD Power Loss Recovery prompt while streaming over USB
-    let _ = send_command(&mut *port, "M413 S0", Duration::from_secs(5));
-    if ignore_runout {
-        let _ = send_command(&mut *port, "M412 S0", Duration::from_secs(5));
+    if profile.supports_marlin_plr {
+        let _ = send_command_inner(&mut *port, "M413 S0", Duration::from_secs(5), false);
+    }
+    if ignore_runout && profile.supports_marlin_runout_toggle {
+        let _ = send_command_inner(&mut *port, "M412 S0", Duration::from_secs(5), false);
     }
 
     loop {
@@ -403,7 +427,12 @@ pub fn stream_print(
                     Duration::from_secs(120)
                 };
 
-            if let Err(err) = send_command(&mut *port, cmd, timeout) {
+            if let Err(err) = send_command_inner(
+                &mut *port,
+                cmd,
+                timeout,
+                profile.supports_marlin_prompt_ack,
+            ) {
                 if !auto_recover {
                     return Err(err);
                 }
@@ -492,20 +521,23 @@ pub fn stream_print(
             },
         )?;
 
-        // Immediately disable Marlin SD PLR prompt (M413 S0), optionally ignore filament runout (M412 S0),
-        // and restore bed heat from the original G-code before homing so part stays adhered
-        let _ = send_command(&mut *new_port, "M413 S0", Duration::from_secs(5));
-        if ignore_runout {
-            let _ = send_command(&mut *new_port, "M412 S0", Duration::from_secs(5));
+        // Re-detect firmware after reboot, disable Marlin SD PLR prompt (M413 S0) if supported,
+        // optionally ignore filament runout (M412 S0), and restore bed heat before homing
+        profile = detect_firmware(&mut *new_port);
+        if profile.supports_marlin_plr {
+            let _ = send_command_inner(&mut *new_port, "M413 S0", Duration::from_secs(5), false);
+        }
+        if ignore_runout && profile.supports_marlin_runout_toggle {
+            let _ = send_command_inner(&mut *new_port, "M412 S0", Duration::from_secs(5), false);
         }
         let bed_cmd = format!("M140 S{:.0}", res.bed_temp);
-        let _ = send_command(&mut *new_port, &bed_cmd, Duration::from_secs(5));
+        let _ = send_command_inner(&mut *new_port, &bed_cmd, Duration::from_secs(5), false);
         eprintln!(
-            "Auto-recovering from original line {} (Z={:.2}mm, nozzle={:.0}°C, bed={:.0}°C)...",
-            res.start_line, res.resume_z, res.nozzle_temp, res.bed_temp
+            "Auto-recovering [{}] from original line {} (Z={:.2}mm, nozzle={:.0}°C, bed={:.0}°C)...",
+            profile.kind, res.start_line, res.resume_z, res.nozzle_temp, res.bed_temp
         );
 
-        send_recovery_homing(&mut *new_port, &original_path, rec_z)?;
+        send_recovery_homing(&mut *new_port, &profile, &original_path, rec_z)?;
 
         active_path = resume_out;
         cmds = load_commands(&active_path, res.preamble_lines, res.start_line, res.resume_z)?;

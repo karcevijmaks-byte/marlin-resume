@@ -18,13 +18,14 @@ Watch real power-loss recovery on a Kingroon KP3S Pro (PETG 230°C / 75°C):
   - Works great on simple and medium-sized parts.
   - Very small, fragile/thin parts or models with steep overhangs/curves can be tricky or brittle at the resume seam.
   - **Physics limit:** if power stays out long enough for your PEI bed to fully cool down and the part detaches, software cannot re-stick it.
-  - For tall parts (`Z > 25 mm`) or parts occupying the home corner, `G28 Z` is skipped to avoid X-gantry collision (Z is synced via `G92`).
+  - For tall parts (`Z > 25 mm`), parts occupying the home corner, or printers with a **Z-probe / BLTouch / CR-Touch / PINDA** (auto-detected via `M115`), `G28 Z` is automatically skipped to prevent crashing the probe/gantry into the printed part (Z is synced via `G92`).
 
 ## Key Features
 - **Unattended Blackout Recovery (default in `print`):** if USB disconnects mid-print, `marlin-resume` pings the serial port every 3s, immediately restores bed heat from your `.gcode` (PLA/PETG/ABS/TPU — reads exact `M140`/`M104`/`M106`), rewinds 18 commands to compensate for Marlin's planner buffer, safely homes, and resumes from the exact interrupted spot.
 - **Clean Corner Purge & Seam Precision:** two-pass purge line + dry wipe move in the corner (`Z=0.3` only when safe; air-prime for tall/corner parts), then travels at `Z+3` directly over `(last_x, last_y)`, drops to exact `resume_z`, and restores feedrate (`last_f`).
 - **Full Slicer Compatibility:** native support for OrcaSlicer / PrusaSlicer / SuperSlicer / Bambu Studio (`;Z:`, `;WIPE_END`, `G2`/`G3` arcs, `M83`) + fallback support for Cura / Simplify3D (`M82` absolute extrusion via `G92 E<last_e>`, Z-hop & `G91` end-gcode filtering).
 - **Multi-Blackout Safe:** always tracks line numbers against the original `.gcode` file (no nested `_autorecover` files).
+- **Firmware Auto-Detection & BLTouch Safety (`v0.2.0-alpha.1`):** automatically parses `M115` to identify Marlin, Prusa Buddy, Repetier, RepRapFirmware, and Smoothieware, gates Marlin-specific commands (`M413`, `M412`, `M876`/`M108`), warns when a runout sensor lacks `EMERGENCY_PARSER`, and blocks `G28 Z` on Z-probe printers.
 - **SSH / Headless Friendly:** prevents Linux sleep via `systemd-inhibit`, auto-confirms Marlin screen prompts (`M876 S0` / `M108`), disables SD PLR prompts (`M413 S0`), and supports `-f` / `--force` (`M412 S0`) for printers whose filament runout sensor blocks unattended restarts.
 - **Built-in MCP Server:** expose printer control & G-code inspection directly to AI agents.
 

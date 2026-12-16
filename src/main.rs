@@ -1,3 +1,4 @@
+mod firmware;
 mod gcode;
 mod mcp;
 mod printer;
@@ -175,6 +176,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 );
             } else {
                 println!("Port: {}", status.port);
+                println!("Firmware Type: {}", status.profile.kind);
                 if let Some(fw) = status.firmware {
                     println!("Firmware: {fw}");
                 }
@@ -184,9 +186,16 @@ fn run(cli: Cli) -> Result<(), String> {
                 if let Some(p) = status.raw_pos {
                     println!("Position: {p}");
                 }
-                if let Some(zp) = status.has_z_probe {
-                    println!("Z Probe: {}", if zp { "yes" } else { "no (mechanical endstop)" });
-                }
+                println!(
+                    "Z Probe: {} | Runout Sensor: {} | Emergency Parser: {}",
+                    if status.profile.has_z_probe {
+                        "yes (G28 Z blocked on recovery)"
+                    } else {
+                        "no (mechanical endstop)"
+                    },
+                    if status.profile.has_runout_sensor { "yes" } else { "no" },
+                    if status.profile.has_emergency_parser { "yes" } else { "no" },
+                );
                 if let Some(st) = saved {
                     println!(
                         "Saved state: {} ({:.1}% | Z={:.2} | line {} | finished={})",
