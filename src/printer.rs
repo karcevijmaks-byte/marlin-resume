@@ -75,19 +75,22 @@ pub fn clear_stop_flag() {
     let _ = std::fs::remove_file(stop_flag_path());
 }
 
-pub fn safe_emergency_cooldown_and_lift(port: &mut Transport) {
-    // Lift Z+10mm, cool down nozzle & bed, turn off fan, disable steppers
-    for stop_cmd in [
-        "M104 S0",
-        "M140 S0",
-        "M107",
-        "G91",
-        "G1 Z10 F600",
-        "G90",
-        "M84",
-    ] {
-        let _ = send_command_inner(port, stop_cmd, Duration::from_secs(5), false, None);
+/// Attempt safe cooldown and Z+10mm lift. Returns actual Z lift confirmed by the printer (`10.0` or `0.0`).
+/// Sends `M108` first to break out of blocking `M109`/`M190` waits on firmwares with `EMERGENCY_PARSER=1`.
+pub fn safe_emergency_cooldown_and_lift(port: &mut Transport) -> f64 {
+    let _ = send_command_inner(port, "M108", Duration::from_secs(2), false, None);
+    for cmd in ["M104 S0", "M140 S0", "M107"] {
+        let _ = send_command_inner(port, cmd, Duration::from_secs(5), false, None);
     }
+    let mut lifted = 0.0;
+    if send_command_inner(port, "G91", Duration::from_secs(5), false, None).is_ok() {
+        if send_command_inner(port, "G1 Z10 F600", Duration::from_secs(10), false, None).is_ok() {
+            lifted = 10.0;
+        }
+        let _ = send_command_inner(port, "G90", Duration::from_secs(5), false, None);
+    }
+    let _ = send_command_inner(port, "M84", Duration::from_secs(5), false, None);
+    lifted
 }
 
 /// Request an active `marlin-resume print` to stop cleanly via `stop.flag`,
@@ -121,15 +124,15 @@ pub fn stop_print(port_opt: Option<&str>, baud: u32, direct: bool) -> Result<Str
     let (_, mut port) = open_and_probe(&port_name, baud, Duration::from_secs(6), None)?;
     // Abort SD print if any (M524 on Marlin), then cooldown & lift Z
     let _ = send_command_inner(&mut port, "M524", Duration::from_secs(3), false, None);
-    safe_emergency_cooldown_and_lift(&mut port);
+    let lifted = safe_emergency_cooldown_and_lift(&mut port);
 
     if let Some(mut st) = state {
         st.finished = true;
-        st.z_already_lifted_mm = 10.0;
+        st.z_already_lifted_mm += lifted;
         save_state(&st);
     }
     Ok(format!(
-        "Direct stop sent to {port_name}: heaters off, fan off, Z lifted +10mm, motors off."
+        "Direct stop sent to {port_name}: heaters off, fan off, Z lifted +{lifted:.0}mm, motors off."
     ))
 }
 
@@ -796,12 +799,31 @@ fn stream_print_internal(
         let mut last_ok_idx = 0usize;
         let mut lost_connection = false;
 
+        // Mark print as active immediately before the first command (e.g. long M190/M109 preheat)
+        // so `marlin-resume stop` signals `stop.flag` instead of trying to open the busy serial port.
+        let (first_line, first_z, _) = &cmds[0];
+        save_state(&PrintState {
+            file: original_path.display().to_string(),
+            port: port_name.clone(),
+            baud: active_baud,
+            current_line: *first_line,
+            total_commands: total,
+            current_z: *first_z,
+            percent: 0.0,
+            finished: false,
+            updated_unix: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            z_already_lifted_mm: 0.0,
+        });
+
         for (i, (orig_line, z, cmd)) in cmds.iter().enumerate() {
             if is_stop_requested(Some(&running)) {
                 let rewind_idx = last_ok_idx.saturating_sub(MARLIN_BUFFER_REWIND);
                 let (rec_line, rec_z, _) = &cmds[rewind_idx];
                 eprintln!("\nStop requested! Cooling down heaters and lifting Z+10mm...");
-                safe_emergency_cooldown_and_lift(&mut port);
+                let lifted = safe_emergency_cooldown_and_lift(&mut port);
                 clear_stop_flag();
                 save_state(&PrintState {
                     file: original_path.display().to_string(),
@@ -816,7 +838,7 @@ fn stream_print_internal(
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs())
                         .unwrap_or(0),
-                    z_already_lifted_mm: 10.0,
+                    z_already_lifted_mm: lifted,
                 });
                 return Err("Print stopped by user".to_string());
             }
@@ -839,7 +861,7 @@ fn stream_print_internal(
                     let rewind_idx = last_ok_idx.saturating_sub(MARLIN_BUFFER_REWIND);
                     let (rec_line, rec_z, _) = &cmds[rewind_idx];
                     eprintln!("\nStop requested! Cooling down heaters and lifting Z+10mm...");
-                    safe_emergency_cooldown_and_lift(&mut port);
+                    let lifted = safe_emergency_cooldown_and_lift(&mut port);
                     clear_stop_flag();
                     save_state(&PrintState {
                         file: original_path.display().to_string(),
@@ -854,7 +876,7 @@ fn stream_print_internal(
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_secs())
                             .unwrap_or(0),
-                        z_already_lifted_mm: 10.0,
+                        z_already_lifted_mm: lifted,
                     });
                     return Err("Print stopped by user".to_string());
                 }

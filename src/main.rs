@@ -297,6 +297,9 @@ fn run(cli: Cli) -> Result<(), String> {
             port,
             baud,
         } => {
+            if !dry_run {
+                reexec_with_inhibit_if_needed();
+            }
             let saved_state = if from_state {
                 Some(load_state().ok_or("No saved state found in state.json")?)
             } else {
@@ -356,7 +359,6 @@ fn run(cli: Cli) -> Result<(), String> {
             }
 
             if !dry_run {
-                reexec_with_inhibit_if_needed();
                 let _wake_lock = TermuxWakeLock::acquire_if_termux();
                 stream_resumed_print(
                     &src_file,
