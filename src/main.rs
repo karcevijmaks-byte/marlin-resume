@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use gcode::{inspect_gcode, prepare_resume, ResumeOptions};
 use printer::{
     get_status, list_ports, list_sd_files, load_state, open_and_probe, resolve_port, send_command,
-    stream_print,
+    stop_print, stream_print,
 };
 use std::path::PathBuf;
 use std::time::Duration;
@@ -86,6 +86,16 @@ enum Commands {
     /// Immediately heat the bed (useful right after power returns so the part stays stuck)
     HeatBed {
         temp: u16,
+        #[arg(short, long)]
+        port: Option<String>,
+        #[arg(short, long, default_value_t = 115200)]
+        baud: u32,
+    },
+    /// Safely stop an active print (signals running `print` or connects directly: heaters off, Z+10mm, motors off)
+    Stop {
+        /// Skip signaling an active `marlin-resume print` and connect directly to the printer
+        #[arg(long)]
+        direct: bool,
         #[arg(short, long)]
         port: Option<String>,
         #[arg(short, long, default_value_t = 115200)]
@@ -337,6 +347,14 @@ fn run(cli: Cli) -> Result<(), String> {
                 println!("{}", serde_json::json!({ "ok": true, "bed_temp": temp }));
             } else {
                 println!("Bed heating set to {temp}°C on {port_name}");
+            }
+        }
+        Commands::Stop { direct, port, baud } => {
+            let msg = stop_print(port.as_deref(), baud, direct)?;
+            if cli.json {
+                println!("{}", serde_json::json!({ "ok": true, "message": msg }));
+            } else {
+                println!("{msg}");
             }
         }
         Commands::Cmd { gcode, port, baud } => {

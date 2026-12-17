@@ -55,6 +55,80 @@ pub fn state_file_path() -> PathBuf {
     base.join("marlin-resume").join("state.json")
 }
 
+pub fn stop_flag_path() -> PathBuf {
+    state_file_path().with_file_name("stop.flag")
+}
+
+pub fn is_stop_requested(running: Option<&AtomicBool>) -> bool {
+    if let Some(r) = running {
+        if !r.load(Ordering::SeqCst) {
+            return true;
+        }
+    }
+    stop_flag_path().exists()
+}
+
+pub fn clear_stop_flag() {
+    let _ = std::fs::remove_file(stop_flag_path());
+}
+
+pub fn safe_emergency_cooldown_and_lift(port: &mut Transport) {
+    // Lift Z+10mm, cool down nozzle & bed, turn off fan, disable steppers
+    for stop_cmd in [
+        "M104 S0",
+        "M140 S0",
+        "M107",
+        "G91",
+        "G1 Z10 F600",
+        "G90",
+        "M84",
+    ] {
+        let _ = send_command_inner(port, stop_cmd, Duration::from_secs(5), false, None);
+    }
+}
+
+/// Request an active `marlin-resume print` to stop cleanly via `stop.flag`,
+/// or if no active USB stream is running, connect directly to the printer and stop/cooldown it.
+pub fn stop_print(port_opt: Option<&str>, baud: u32, direct: bool) -> Result<String, String> {
+    let state = load_state();
+    let has_active_stream = !direct && state.as_ref().is_some_and(|s| !s.finished);
+
+    if has_active_stream {
+        let flag = stop_flag_path();
+        if let Some(parent) = flag.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(&flag, "stop\n")
+            .map_err(|e| format!("Failed to write stop signal {}: {e}", flag.display()))?;
+
+        // Wait up to 4 seconds for the active print process to observe the flag and clean up
+        for _ in 0..40 {
+            if !flag.exists() {
+                return Ok(
+                    "Active USB print stopped cleanly (heaters off, Z lifted +10mm).".to_string(),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // Active process wasn't running (stale state.json); remove flag and fall back to direct stop
+        clear_stop_flag();
+    }
+
+    let port_name = resolve_port(port_opt)?;
+    let (_, mut port) = open_and_probe(&port_name, baud, Duration::from_secs(6), None)?;
+    // Abort SD print if any (M524 on Marlin), then cooldown & lift Z
+    let _ = send_command_inner(&mut port, "M524", Duration::from_secs(3), false, None);
+    safe_emergency_cooldown_and_lift(&mut port);
+
+    if let Some(mut st) = state {
+        st.finished = true;
+        save_state(&st);
+    }
+    Ok(format!(
+        "Direct stop sent to {port_name}: heaters off, fan off, Z lifted +10mm, motors off."
+    ))
+}
+
 pub fn load_state() -> Option<PrintState> {
     let path = state_file_path();
     let data = std::fs::read_to_string(path).ok()?;
@@ -226,7 +300,7 @@ pub fn probe_port_ready(
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         let attempt_timeout = remaining.min(Duration::from_millis(2000));
-        if send_command_inner(port, "M105", attempt_timeout, false).is_ok() {
+        if send_command_inner(port, "M105", attempt_timeout, false, running).is_ok() {
             return true;
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -282,7 +356,7 @@ pub fn send_command(
     cmd: &str,
     timeout: Duration,
 ) -> Result<Vec<String>, String> {
-    send_command_inner(port, cmd, timeout, true)
+    send_command_inner(port, cmd, timeout, true, None)
 }
 
 fn send_command_inner(
@@ -290,6 +364,7 @@ fn send_command_inner(
     cmd: &str,
     timeout: Duration,
     auto_confirm: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<String>, String> {
     let line = format!("{cmd}\n");
     port.write_all(line.as_bytes())
@@ -301,8 +376,15 @@ fn send_command_inner(
     let mut lines = Vec::new();
     let deadline = Instant::now() + timeout;
     let mut last_auto_confirm = Instant::now() - Duration::from_secs(10);
+    let mut last_stop_check = Instant::now();
 
     loop {
+        if cancel.is_some() && last_stop_check.elapsed() >= Duration::from_millis(80) {
+            if is_stop_requested(cancel) {
+                return Err("STOP_REQUESTED".to_string());
+            }
+            last_stop_check = Instant::now();
+        }
         if Instant::now() > deadline {
             return Err(format!("Timeout waiting for 'ok' on '{cmd}'"));
         }
@@ -351,7 +433,7 @@ fn send_command_inner(
 }
 
 pub fn detect_firmware(port: &mut Transport) -> FirmwareProfile {
-    match send_command_inner(port, "M115", Duration::from_secs(5), false) {
+    match send_command_inner(port, "M115", Duration::from_secs(5), false, None) {
         Ok(lines) => FirmwareProfile::from_m115(&lines),
         Err(_) => FirmwareProfile::default(),
     }
@@ -364,7 +446,7 @@ pub fn get_status_on_port(
 ) -> Result<PrinterStatus, String> {
     let m105 = send_command(port, "M105", Duration::from_secs(5))?;
     let m114 = send_command(port, "M114", Duration::from_secs(5))?;
-    let m115 = send_command_inner(port, "M115", Duration::from_secs(5), false)?;
+    let m115 = send_command_inner(port, "M115", Duration::from_secs(5), false, None)?;
 
     let raw_temps = m105.into_iter().find(|l| l.contains("T:") || l.contains("B:"));
     let raw_pos = m114.into_iter().find(|l| l.contains("X:") && l.contains("Z:"));
@@ -467,7 +549,7 @@ fn wait_for_reconnect(
     running: &AtomicBool,
 ) -> Result<(String, u32, Transport), String> {
     eprintln!("Waiting for printer to come back online (DTR-safe reconnect)...");
-    while running.load(Ordering::SeqCst) {
+    while !is_stop_requested(Some(running)) {
         if let Ok(port_name) = resolve_port(port_opt) {
             if let Ok((active_baud, ser)) = open_and_probe(
                 &port_name,
@@ -480,13 +562,15 @@ fn wait_for_reconnect(
             }
         }
         for _ in 0..30 {
-            if !running.load(Ordering::SeqCst) {
-                return Err("Aborted while waiting for power recovery".to_string());
+            if is_stop_requested(Some(running)) {
+                clear_stop_flag();
+                return Err("Stopped while waiting for power recovery".to_string());
             }
             std::thread::sleep(Duration::from_millis(100));
         }
     }
-    Err("Aborted while waiting for power recovery".to_string())
+    clear_stop_flag();
+    Err("Stopped while waiting for power recovery".to_string())
 }
 
 pub fn send_recovery_homing(
@@ -497,10 +581,10 @@ pub fn send_recovery_homing(
 ) -> Result<(), String> {
     let ack = profile.supports_marlin_prompt_ack;
     // Always lift Z first so nozzle clears the printed part
-    send_command_inner(ser, "G91", Duration::from_secs(10), ack)?;
-    send_command_inner(ser, "G1 Z10 F600", Duration::from_secs(30), ack)?;
-    send_command_inner(ser, "G90", Duration::from_secs(10), ack)?;
-    send_command_inner(ser, "G28 X Y", Duration::from_secs(60), ack)?;
+    send_command_inner(ser, "G91", Duration::from_secs(10), ack, None)?;
+    send_command_inner(ser, "G1 Z10 F600", Duration::from_secs(30), ack, None)?;
+    send_command_inner(ser, "G90", Duration::from_secs(10), ack, None)?;
+    send_command_inner(ser, "G28 X Y", Duration::from_secs(60), ack, None)?;
 
     let summary = inspect_gcode(original_gcode, None).ok();
     let corner_clear = summary
@@ -511,18 +595,18 @@ pub fn send_recovery_homing(
     let (allow_z_home, reason) = profile.can_safe_home_z(corner_clear, last_z, 25.0);
     if allow_z_home {
         eprintln!("{reason}");
-        send_command_inner(ser, "G28 Z", Duration::from_secs(60), ack)?;
+        send_command_inner(ser, "G28 Z", Duration::from_secs(60), ack, None)?;
     } else {
         let lifted_z = last_z + 10.0;
         eprintln!("{reason}; syncing Z={lifted_z:.2}mm via G92.");
-        send_command_inner(ser, &format!("G92 Z{lifted_z:.2}"), Duration::from_secs(10), ack)?;
+        send_command_inner(ser, &format!("G92 Z{lifted_z:.2}"), Duration::from_secs(10), ack, None)?;
     }
 
     // Stock Marlin (especially Creality / Ender 3) disables saved bed mesh after any G28.
     // Re-enable stored mesh bed leveling without re-probing!
     if profile.has_autolevel && profile.supports_marlin_plr {
         eprintln!("Re-enabling saved bed leveling mesh (M420 S1) after G28.");
-        let _ = send_command_inner(ser, "M420 S1", Duration::from_secs(10), ack);
+        let _ = send_command_inner(ser, "M420 S1", Duration::from_secs(10), ack, None);
     }
 
     Ok(())
@@ -549,6 +633,7 @@ pub fn stream_print(
     let _ = ctrlc::set_handler(move || {
         r_clone.store(false, Ordering::SeqCst);
     });
+    clear_stop_flag();
 
     let (mut active_baud, mut port) =
         open_and_probe(&port_name, baud, Duration::from_secs(10), Some(&running))?;
@@ -567,10 +652,10 @@ pub fn stream_print(
         );
     }
     if profile.supports_marlin_plr {
-        let _ = send_command_inner(&mut port, "M413 S0", Duration::from_secs(5), false);
+        let _ = send_command_inner(&mut port, "M413 S0", Duration::from_secs(5), false, None);
     }
     if ignore_runout && profile.supports_marlin_runout_toggle {
-        let _ = send_command_inner(&mut port, "M412 S0", Duration::from_secs(5), false);
+        let _ = send_command_inner(&mut port, "M412 S0", Duration::from_secs(5), false, None);
     }
 
     loop {
@@ -590,12 +675,25 @@ pub fn stream_print(
         let mut lost_connection = false;
 
         for (i, (orig_line, z, cmd)) in cmds.iter().enumerate() {
-            if !running.load(Ordering::SeqCst) {
-                eprintln!("\nInterrupted! Cooling down and lifting Z+10mm...");
-                for stop_cmd in ["M104 S0", "M140 S0", "M107", "G91", "G1 Z10 F600", "G90"] {
-                    let _ = send_command(&mut port, stop_cmd, Duration::from_secs(5));
-                }
-                return Err("Print aborted by user".to_string());
+            if is_stop_requested(Some(&running)) {
+                eprintln!("\nStop requested! Cooling down heaters and lifting Z+10mm...");
+                safe_emergency_cooldown_and_lift(&mut port);
+                clear_stop_flag();
+                save_state(&PrintState {
+                    file: original_path.display().to_string(),
+                    port: port_name.clone(),
+                    baud: active_baud,
+                    current_line: *orig_line,
+                    total_commands: total,
+                    current_z: *z,
+                    percent: (i as f64) * 100.0 / (total as f64),
+                    finished: true,
+                    updated_unix: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0),
+                });
+                return Err("Print stopped by user".to_string());
             }
 
             let timeout =
@@ -610,7 +708,28 @@ pub fn stream_print(
                 cmd,
                 timeout,
                 profile.supports_marlin_prompt_ack,
+                Some(&running),
             ) {
+                if err == "STOP_REQUESTED" || is_stop_requested(Some(&running)) {
+                    eprintln!("\nStop requested! Cooling down heaters and lifting Z+10mm...");
+                    safe_emergency_cooldown_and_lift(&mut port);
+                    clear_stop_flag();
+                    save_state(&PrintState {
+                        file: original_path.display().to_string(),
+                        port: port_name.clone(),
+                        baud: active_baud,
+                        current_line: *orig_line,
+                        total_commands: total,
+                        current_z: *z,
+                        percent: (i as f64) * 100.0 / (total as f64),
+                        finished: true,
+                        updated_unix: std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0),
+                    });
+                    return Err("Print stopped by user".to_string());
+                }
                 if !auto_recover {
                     return Err(err);
                 }
@@ -701,13 +820,13 @@ pub fn stream_print(
 
         profile = detect_firmware(&mut new_port);
         if profile.supports_marlin_plr {
-            let _ = send_command_inner(&mut new_port, "M413 S0", Duration::from_secs(5), false);
+            let _ = send_command_inner(&mut new_port, "M413 S0", Duration::from_secs(5), false, None);
         }
         if ignore_runout && profile.supports_marlin_runout_toggle {
-            let _ = send_command_inner(&mut new_port, "M412 S0", Duration::from_secs(5), false);
+            let _ = send_command_inner(&mut new_port, "M412 S0", Duration::from_secs(5), false, None);
         }
         let bed_cmd = format!("M140 S{:.0}", res.bed_temp);
-        let _ = send_command_inner(&mut new_port, &bed_cmd, Duration::from_secs(5), false);
+        let _ = send_command_inner(&mut new_port, &bed_cmd, Duration::from_secs(5), false, None);
         eprintln!(
             "Auto-recovering [{}] from original line {} (Z={:.2}mm, nozzle={:.0}°C, bed={:.0}°C)...",
             profile.kind, res.start_line, res.resume_z, res.nozzle_temp, res.bed_temp
@@ -967,6 +1086,39 @@ mod tcp_tests {
         assert!(
             t0.elapsed() < Duration::from_secs(2),
             "TCP EOF must fail immediately, not wait for 60s timeout!"
+        );
+        let _ = server.join();
+    }
+
+    #[test]
+    fn test_instant_cancel_during_long_command() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            // Hold connection open without replying `ok` (simulating a long M109/M190 heating wait)
+            let _ = reader.read_line(&mut line);
+            std::thread::sleep(Duration::from_secs(2));
+        });
+
+        let tcp_url = format!("tcp://{addr}");
+        let mut tr = Transport::Tcp(open_tcp(&tcp_url).unwrap());
+        let running = Arc::new(AtomicBool::new(true));
+        let r_flag = Arc::clone(&running);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            r_flag.store(false, Ordering::SeqCst);
+        });
+
+        let t0 = Instant::now();
+        let res = send_command_inner(&mut tr, "M109 S235", Duration::from_secs(60), false, Some(&running));
+        assert_eq!(res.unwrap_err(), "STOP_REQUESTED");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "Cancel must interrupt long M109 wait immediately!"
         );
         let _ = server.join();
     }

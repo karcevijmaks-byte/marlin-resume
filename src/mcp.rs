@@ -1,7 +1,7 @@
 use crate::gcode::{inspect_gcode, prepare_resume, ResumeOptions};
 use crate::printer::{
     get_status_on_port, list_sd_on_port, load_state, open_and_probe, resolve_port, send_command,
-    Transport,
+    stop_print, Transport,
 };
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -112,6 +112,14 @@ fn handle_tool_call(session: &mut McpSession, name: &str, args: &Value) -> Value
                 }
             }
         }
+        "printer_stop" => {
+            let direct = args.get("direct").and_then(|v| v.as_bool()).unwrap_or(false);
+            session.drop_conn();
+            match stop_print(port, baud, direct) {
+                Ok(msg) => tool_result_ok(json!({ "ok": true, "message": msg })),
+                Err(e) => tool_result_err(&e),
+            }
+        }
         "sd_list" => {
             let res = session
                 .ensure_conn(port, baud)
@@ -212,6 +220,18 @@ pub fn run_mcp_server() -> Result<(), String> {
                                 "baud": { "type": "integer", "default": 115200 }
                             },
                             "required": ["gcode"]
+                        }
+                    },
+                    {
+                        "name": "printer_stop",
+                        "description": "Safely stop an active print (signals running USB stream via stop.flag or sends cooldown + Z+10mm + M84 directly).",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "direct": { "type": "boolean", "default": false },
+                                "port": { "type": "string" },
+                                "baud": { "type": "integer", "default": 115200 }
+                            }
                         }
                     },
                     {

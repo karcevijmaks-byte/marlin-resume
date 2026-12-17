@@ -64,6 +64,9 @@ marlin-resume inspect model.gcode --z 6.2
 # Stream a G-code file over USB (auto-recover enabled by default)
 marlin-resume print model.gcode
 
+# Safely stop an active print from another terminal / SSH (heaters off, Z+10mm, motors off)
+marlin-resume stop
+
 # Unattended print ignoring filament runout sensor (M412 S0)
 marlin-resume print model.gcode -f
 
@@ -104,6 +107,7 @@ marlin-resume mcp
 Tools exposed over MCP:
 - `printer_status` — temps (`M105`), position (`M114`), firmware (`M115`), saved state
 - `printer_command` — send a single G-code command (`M140 S75`, `G28 X Y`, etc.)
+- `printer_stop` — safely stop an active print (heaters off, fan off, lift Z+10mm, motors off)
 - `sd_list` — list files and byte sizes on the printer SD card (`M20`)
 - `gcode_inspect` — bounding box, layers, temps, solid XY probe point
 - `gcode_prepare_resume` — generate a safe resumed `.gcode` from `target_z` or `from_line`
