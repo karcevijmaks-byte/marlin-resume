@@ -377,6 +377,7 @@ fn send_command_inner(
     let deadline = Instant::now() + timeout;
     let mut last_auto_confirm = Instant::now() - Duration::from_secs(10);
     let mut last_stop_check = Instant::now();
+    let mut consecutive_zero_reads = 0u32;
 
     loop {
         if cancel.is_some() && last_stop_check.elapsed() >= Duration::from_millis(80) {
@@ -396,9 +397,16 @@ fn send_command_inner(
                         "TCP bridge closed connection while waiting for 'ok' on '{cmd}'"
                     ));
                 }
+                consecutive_zero_reads += 1;
+                if consecutive_zero_reads >= 20 {
+                    return Err(format!(
+                        "USB serial device disconnected (EOF) while waiting for 'ok' on '{cmd}'"
+                    ));
+                }
                 std::thread::sleep(Duration::from_millis(5));
             }
             Ok(_) => {
+                consecutive_zero_reads = 0;
                 let t = resp.trim().to_string();
                 if t.is_empty() {
                     continue;
@@ -592,7 +600,7 @@ pub fn send_recovery_homing(
         .and_then(|s| s.bbox.as_ref())
         .is_some_and(|b| b.min_x > 25.0 || b.min_y > 25.0);
 
-    let (allow_z_home, reason) = profile.can_safe_home_z(corner_clear, last_z, 25.0);
+    let (allow_z_home, reason) = profile.can_safe_home_z(corner_clear, last_z, 10.0);
     if allow_z_home {
         eprintln!("{reason}");
         send_command_inner(ser, "G28 Z", Duration::from_secs(60), ack, None)?;
@@ -825,8 +833,10 @@ pub fn stream_print(
         if ignore_runout && profile.supports_marlin_runout_toggle {
             let _ = send_command_inner(&mut new_port, "M412 S0", Duration::from_secs(5), false, None);
         }
-        let bed_cmd = format!("M140 S{:.0}", res.bed_temp);
-        let _ = send_command_inner(&mut new_port, &bed_cmd, Duration::from_secs(5), false, None);
+        if res.bed_temp > 0.0 {
+            let bed_cmd = format!("M140 S{:.0}", res.bed_temp);
+            let _ = send_command_inner(&mut new_port, &bed_cmd, Duration::from_secs(5), false, None);
+        }
         eprintln!(
             "Auto-recovering [{}] from original line {} (Z={:.2}mm, nozzle={:.0}°C, bed={:.0}°C)...",
             profile.kind, res.start_line, res.resume_z, res.nozzle_temp, res.bed_temp

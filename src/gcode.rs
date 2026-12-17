@@ -298,8 +298,8 @@ pub fn prepare_resume(
     let file = File::open(src_path).map_err(|e| format!("Cannot open {}: {e}", src_path.display()))?;
     let reader = BufReader::new(file);
 
-    let mut active_nozzle = 215.0f64;
-    let mut active_bed = 60.0f64;
+    let mut active_nozzle: Option<f64> = None;
+    let mut active_bed: Option<f64> = None;
     let mut active_fan = 0u8;
     let mut relative_extrusion = false;
     let mut relative_pos = false;
@@ -368,13 +368,13 @@ pub fn prepare_resume(
         } else if cmd.starts_with("M104 ") || cmd.starts_with("M109 ") {
             if let Some(s) = parse_param(cmd, 'S') {
                 if s > 0.0 {
-                    active_nozzle = s;
+                    active_nozzle = Some(s);
                 }
             }
         } else if cmd.starts_with("M140 ") || cmd.starts_with("M190 ") {
             if let Some(s) = parse_param(cmd, 'S') {
                 if s > 0.0 {
-                    active_bed = s;
+                    active_bed = Some(s);
                 }
             }
         } else if cmd.starts_with("M106 ") {
@@ -492,17 +492,35 @@ pub fn prepare_resume(
         }
     }
 
-    let nozzle = opts.nozzle_temp.unwrap_or(active_nozzle);
-    let bed = opts.bed_temp.unwrap_or(active_bed);
+    let nozzle = opts.nozzle_temp.or(active_nozzle).unwrap_or(0.0);
+    let bed = opts.bed_temp.or(active_bed).unwrap_or(0.0);
+    let cold_dry_run = nozzle <= 0.0 && bed <= 0.0;
 
-    // Only drop to Z=0.3 for a bed prime line if the part is low (<=15mm) AND doesn't occupy the prime strip
+    // Only drop to Z=0.3 for a bed prime line if heating is active, the part is low (<=10mm),
+    // AND doesn't occupy the prime strip (prevents X-gantry collision on KP3S Pro / Ender 3).
     let prime_corner_occupied = min_x < (opts.prime_x + 15.0) && min_y < (opts.prime_y + 55.0);
-    let safe_bed_prime = resume_z <= 15.0 && !prime_corner_occupied;
+    let safe_bed_prime = !cold_dry_run && resume_z <= 10.0 && !prime_corner_occupied;
 
-    let prime_block = if safe_bed_prime {
+    let heat_block = if cold_dry_run {
+        String::new()
+    } else {
+        format!(
+            "M140 S{bed:.0}\n\
+             M104 S{nozzle:.0}\n\
+             M190 S{bed:.0}\n\
+             M109 S{nozzle:.0}\n\
+             M106 S{active_fan}\n"
+        )
+    };
+
+    let prime_block = if cold_dry_run {
+        String::new()
+    } else if safe_bed_prime {
         // Two-pass purge line + dry wipe move to cleanly shear off any nozzle ooze in the corner
         format!(
-            "G1 Z0.3 F600\n\
+            "M83\n\
+             G92 E0\n\
+             G1 Z0.3 F600\n\
              G1 X{:.2} Y{:.2} E4.0 F600\n\
              G1 X{:.2} Y{:.2} F3000\n\
              G1 X{:.2} Y{:.2} E2.5 F600\n\
@@ -518,7 +536,9 @@ pub fn prepare_resume(
             opts.prime_y,
         )
     } else {
-        "G1 E3.0 F300\n\
+        "M83\n\
+         G92 E0\n\
+         G1 E3.0 F300\n\
          G1 E-0.8 F2400\n"
             .to_string()
     };
@@ -530,16 +550,18 @@ pub fn prepare_resume(
         (Some(x), Some(y)) => format!("G0 X{x:.3} Y{y:.3} F3000\n"),
         _ => String::new(),
     };
-    let unretract_cmd = if skipped_wipe {
+    let unretract_cmd = if skipped_wipe || cold_dry_run {
         String::new()
     } else {
         "G1 E0.8 F1800\n".to_string()
     };
     let restore_feedrate = format!("G1 F{:.0}\n", last_f.unwrap_or(2400.0));
-    let extrusion_restore = if relative_extrusion {
-        "M83\nG92 E0".to_string()
+    let extrusion_restore = if cold_dry_run {
+        String::new()
+    } else if relative_extrusion {
+        "M83\nG92 E0\n".to_string()
     } else {
-        format!("M82\nG92 E{last_e:.5}")
+        format!("M82\nG92 E{last_e:.5}\n")
     };
 
     let out_file = File::create(out_path).map_err(|e| format!("Cannot create {}: {e}", out_path.display()))?;
@@ -552,29 +574,18 @@ pub fn prepare_resume(
          G1 Z10 F600\n\
          G90\n\
          G1 X{:.2} Y{:.2} F3000\n\
-         M140 S{:.0}\n\
-         M104 S{:.0}\n\
-         M190 S{:.0}\n\
-         M109 S{:.0}\n\
-         M106 S{}\n\
-         M83\n\
-         G92 E0\n\
+         {heat_block}\
          {prime_block}\
          G1 Z{:.3} F1200\n\
          {return_travel}\
          G1 Z{:.3} F600\n\
          {unretract_cmd}\
-         {extrusion_restore}\n\
+         {extrusion_restore}\
          {restore_feedrate}",
         cut_idx + 1,
         if relative_extrusion { "M83" } else { "M82" },
         opts.prime_x,
         opts.prime_y,
-        bed,
-        nozzle,
-        bed,
-        nozzle,
-        active_fan,
         resume_z + 3.0,
         resume_z,
     );
