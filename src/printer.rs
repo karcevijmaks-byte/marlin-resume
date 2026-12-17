@@ -45,6 +45,9 @@ pub struct PrintState {
     pub percent: f64,
     pub finished: bool,
     pub updated_unix: u64,
+    /// Extra Z height (mm) already lifted above `current_z` during a clean `stop` / `Ctrl+C`.
+    #[serde(default)]
+    pub z_already_lifted_mm: f64,
 }
 
 pub fn state_file_path() -> PathBuf {
@@ -122,6 +125,7 @@ pub fn stop_print(port_opt: Option<&str>, baud: u32, direct: bool) -> Result<Str
 
     if let Some(mut st) = state {
         st.finished = true;
+        st.z_already_lifted_mm = 10.0;
         save_state(&st);
     }
     Ok(format!(
@@ -312,6 +316,9 @@ pub fn probe_port_ready(
         let remaining = deadline.saturating_duration_since(Instant::now());
         let attempt_timeout = remaining.min(Duration::from_millis(2000));
         if send_command_inner(port, "M105", attempt_timeout, false, running).is_ok() {
+            // Drain any stale queued `ok` responses from earlier M105 probes sent while MCU was booting
+            std::thread::sleep(Duration::from_millis(120));
+            port.clear_buffers();
             return true;
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -602,11 +609,26 @@ pub fn send_recovery_homing(
     original_gcode: &Path,
     last_z: f64,
 ) -> Result<(), String> {
+    send_recovery_homing_with_offset(ser, profile, original_gcode, last_z, 0.0)
+}
+
+pub fn send_recovery_homing_with_offset(
+    ser: &mut Transport,
+    profile: &FirmwareProfile,
+    original_gcode: &Path,
+    last_z: f64,
+    already_lifted_z: f64,
+) -> Result<(), String> {
     let ack = profile.supports_marlin_prompt_ack;
-    // Always lift Z first so nozzle clears the printed part
-    send_command_inner(ser, "G91", Duration::from_secs(10), ack, None)?;
-    send_command_inner(ser, "G1 Z10 F600", Duration::from_secs(30), ack, None)?;
-    send_command_inner(ser, "G90", Duration::from_secs(10), ack, None)?;
+    // Always lift Z first (if not already lifted) so nozzle clears the printed part
+    let extra_lift = if already_lifted_z >= 10.0 { 0.0 } else { 10.0 };
+    if extra_lift > 0.0 {
+        send_command_inner(ser, "G91", Duration::from_secs(10), ack, None)?;
+        send_command_inner(ser, &format!("G1 Z{extra_lift:.2} F600"), Duration::from_secs(30), ack, None)?;
+        send_command_inner(ser, "G90", Duration::from_secs(10), ack, None)?;
+    } else {
+        send_command_inner(ser, "G90", Duration::from_secs(10), ack, None)?;
+    }
     send_command_inner(ser, "G28 X Y", Duration::from_secs(60), ack, None)?;
 
     let summary = inspect_gcode(original_gcode, None).ok();
@@ -620,9 +642,15 @@ pub fn send_recovery_homing(
         eprintln!("{reason}");
         send_command_inner(ser, "G28 Z", Duration::from_secs(60), ack, None)?;
     } else {
-        let lifted_z = last_z + 10.0;
-        eprintln!("{reason}; syncing Z={lifted_z:.2}mm via G92.");
-        send_command_inner(ser, &format!("G92 Z{lifted_z:.2}"), Duration::from_secs(10), ack, None)?;
+        let current_physical_z = last_z + already_lifted_z + extra_lift;
+        eprintln!("{reason}; syncing Z={current_physical_z:.2}mm via G92.");
+        send_command_inner(
+            ser,
+            &format!("G92 Z{current_physical_z:.2}"),
+            Duration::from_secs(10),
+            ack,
+            None,
+        )?;
     }
 
     // Stock Marlin (especially Creality / Ender 3) disables saved bed mesh after any G28.
@@ -642,11 +670,73 @@ pub fn stream_print(
     auto_recover: bool,
     ignore_runout: bool,
 ) -> Result<(), String> {
+    stream_print_internal(
+        gcode_path,
+        gcode_path,
+        0,
+        1,
+        0.0,
+        None,
+        port_opt,
+        baud,
+        auto_recover,
+        ignore_runout,
+    )
+}
+
+/// Start a resumed print cleanly (used by `marlin-resume resume` / `usbresume`):
+/// performs safe recovery homing (accounting for any prior Z+10 lift from `stop`),
+/// then streams the resumed G-code while mapping line numbers back to `original_path`.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_resumed_print(
+    original_path: &Path,
+    resumed_path: &Path,
+    preamble_lines: usize,
+    start_line: usize,
+    resume_z: f64,
+    already_lifted_z: f64,
+    port_opt: Option<&str>,
+    baud: u32,
+    auto_recover: bool,
+    ignore_runout: bool,
+) -> Result<(), String> {
+    stream_print_internal(
+        original_path,
+        resumed_path,
+        preamble_lines,
+        start_line,
+        resume_z,
+        Some(already_lifted_z),
+        port_opt,
+        baud,
+        auto_recover,
+        ignore_runout,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_print_internal(
+    original_gcode: &Path,
+    initial_stream_path: &Path,
+    initial_preamble_lines: usize,
+    initial_orig_start_line: usize,
+    initial_z: f64,
+    resume_homing_already_lifted: Option<f64>,
+    port_opt: Option<&str>,
+    baud: u32,
+    auto_recover: bool,
+    ignore_runout: bool,
+) -> Result<(), String> {
     // Always keep reference to the original source G-code so multiple blackouts never nest `_autorecover`
-    let original_path = gcode_path.to_path_buf();
-    let mut active_path = original_path.clone();
+    let original_path = original_gcode.to_path_buf();
+    let mut active_path = initial_stream_path.to_path_buf();
     let mut port_name = resolve_port(port_opt)?;
-    let mut cmds = load_commands(&active_path, 0, 1, 0.0)?;
+    let mut cmds = load_commands(
+        &active_path,
+        initial_preamble_lines,
+        initial_orig_start_line,
+        initial_z,
+    )?;
     if cmds.is_empty() {
         return Err("No G-code commands found in file.".to_string());
     }
@@ -680,6 +770,15 @@ pub fn stream_print(
     if ignore_runout && profile.supports_marlin_runout_toggle {
         let _ = send_command_inner(&mut port, "M412 S0", Duration::from_secs(5), false, None);
     }
+    if let Some(already_lifted) = resume_homing_already_lifted {
+        send_recovery_homing_with_offset(
+            &mut port,
+            &profile,
+            &original_path,
+            initial_z,
+            already_lifted,
+        )?;
+    }
 
     loop {
         let total = cmds.len();
@@ -699,6 +798,8 @@ pub fn stream_print(
 
         for (i, (orig_line, z, cmd)) in cmds.iter().enumerate() {
             if is_stop_requested(Some(&running)) {
+                let rewind_idx = last_ok_idx.saturating_sub(MARLIN_BUFFER_REWIND);
+                let (rec_line, rec_z, _) = &cmds[rewind_idx];
                 eprintln!("\nStop requested! Cooling down heaters and lifting Z+10mm...");
                 safe_emergency_cooldown_and_lift(&mut port);
                 clear_stop_flag();
@@ -706,15 +807,16 @@ pub fn stream_print(
                     file: original_path.display().to_string(),
                     port: port_name.clone(),
                     baud: active_baud,
-                    current_line: *orig_line,
+                    current_line: *rec_line,
                     total_commands: total,
-                    current_z: *z,
-                    percent: (i as f64) * 100.0 / (total as f64),
+                    current_z: *rec_z,
+                    percent: (rewind_idx as f64) * 100.0 / (total as f64),
                     finished: true,
                     updated_unix: std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs())
                         .unwrap_or(0),
+                    z_already_lifted_mm: 10.0,
                 });
                 return Err("Print stopped by user".to_string());
             }
@@ -734,6 +836,8 @@ pub fn stream_print(
                 Some(&running),
             ) {
                 if err == "STOP_REQUESTED" || is_stop_requested(Some(&running)) {
+                    let rewind_idx = last_ok_idx.saturating_sub(MARLIN_BUFFER_REWIND);
+                    let (rec_line, rec_z, _) = &cmds[rewind_idx];
                     eprintln!("\nStop requested! Cooling down heaters and lifting Z+10mm...");
                     safe_emergency_cooldown_and_lift(&mut port);
                     clear_stop_flag();
@@ -741,15 +845,16 @@ pub fn stream_print(
                         file: original_path.display().to_string(),
                         port: port_name.clone(),
                         baud: active_baud,
-                        current_line: *orig_line,
+                        current_line: *rec_line,
                         total_commands: total,
-                        current_z: *z,
-                        percent: (i as f64) * 100.0 / (total as f64),
+                        current_z: *rec_z,
+                        percent: (rewind_idx as f64) * 100.0 / (total as f64),
                         finished: true,
                         updated_unix: std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_secs())
                             .unwrap_or(0),
+                        z_already_lifted_mm: 10.0,
                     });
                     return Err("Print stopped by user".to_string());
                 }
@@ -774,6 +879,7 @@ pub fn stream_print(
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs())
                         .unwrap_or(0),
+                    z_already_lifted_mm: 0.0,
                 });
                 last_ok_idx = rewind_idx;
                 lost_connection = true;
@@ -804,6 +910,7 @@ pub fn stream_print(
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs())
                         .unwrap_or(0),
+                    z_already_lifted_mm: 0.0,
                 });
                 last_log = Instant::now();
             }

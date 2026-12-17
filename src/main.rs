@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use gcode::{inspect_gcode, prepare_resume, ResumeOptions};
 use printer::{
     get_status, list_ports, list_sd_files, load_state, open_and_probe, resolve_port, send_command,
-    stop_print, stream_print,
+    stop_print, stream_print, stream_resumed_print,
 };
 use std::path::PathBuf;
 use std::time::Duration;
@@ -60,7 +60,8 @@ enum Commands {
     },
     /// Generate a resumed G-code from a given Z height or saved state (and optionally start printing)
     Resume {
-        file: PathBuf,
+        /// Path to original .gcode (optional when using --from-state)
+        file: Option<PathBuf>,
         #[arg(long)]
         z: Option<f64>,
         #[arg(long)]
@@ -296,20 +297,42 @@ fn run(cli: Cli) -> Result<(), String> {
             port,
             baud,
         } => {
-            let (target_z, line_opt) = if from_state {
-                let st = load_state().ok_or("No saved state found in state.json")?;
-                (Some(st.current_z), Some(st.current_line))
+            let saved_state = if from_state {
+                Some(load_state().ok_or("No saved state found in state.json")?)
             } else {
-                (z, from_line)
+                None
+            };
+
+            let src_file = match file {
+                Some(p) => p,
+                None => {
+                    let st = saved_state
+                        .as_ref()
+                        .ok_or("Provide a .gcode file path or pass --from-state")?;
+                    PathBuf::from(&st.file)
+                }
+            };
+
+            let (target_z, line_opt, already_lifted_z) = if let Some(st) = &saved_state {
+                (
+                    Some(z.unwrap_or(st.current_z)),
+                    Some(from_line.unwrap_or(st.current_line)),
+                    st.z_already_lifted_mm,
+                )
+            } else {
+                (z, from_line, 0.0)
             };
 
             let out_path = out.unwrap_or_else(|| {
-                let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("resumed");
-                file.with_file_name(format!("{stem}_resume.gcode"))
+                let stem = src_file
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("resumed");
+                src_file.with_file_name(format!("{stem}_resume.gcode"))
             });
 
             let res = prepare_resume(
-                &file,
+                &src_file,
                 &out_path,
                 &ResumeOptions {
                     target_z,
@@ -335,7 +358,18 @@ fn run(cli: Cli) -> Result<(), String> {
             if !dry_run {
                 reexec_with_inhibit_if_needed();
                 let _wake_lock = TermuxWakeLock::acquire_if_termux();
-                stream_print(&out_path, port.as_deref(), baud, !no_auto_recover, ignore_runout)?;
+                stream_resumed_print(
+                    &src_file,
+                    &out_path,
+                    res.preamble_lines,
+                    res.start_line,
+                    res.resume_z,
+                    already_lifted_z,
+                    port.as_deref(),
+                    baud,
+                    !no_auto_recover,
+                    ignore_runout,
+                )?;
             }
         }
         Commands::HeatBed { temp, port, baud } => {
