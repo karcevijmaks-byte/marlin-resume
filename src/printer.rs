@@ -222,6 +222,14 @@ impl Transport {
     pub fn is_tcp(&self) -> bool {
         matches!(self, Transport::Tcp(_))
     }
+
+    /// Flush/discard kernel serial TX/RX buffers before closing so Linux `ch341` driver
+    /// never blocks indefinitely in `tty_wait_until_sent` during close() after power loss.
+    pub fn clear_buffers(&mut self) {
+        if let Transport::Serial(s) = self {
+            let _ = s.clear(serialport::ClearBuffer::All);
+        }
+    }
 }
 
 impl Read for Transport {
@@ -243,7 +251,10 @@ impl Write for Transport {
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
-            Transport::Serial(s) => s.flush(),
+            // Do NOT call SerialPort::flush() (tcdrain) on Linux: when CH340/USB-serial loses
+            // power on the MCU side, tcdrain() blocks indefinitely in kernel `tty_wait_until_sent`.
+            // Raw serial write() already writes directly to the kernel fd without userspace buffering.
+            Transport::Serial(_) => Ok(()),
             Transport::Tcp(t) => t.flush(),
         }
     }
@@ -553,23 +564,27 @@ fn load_commands(
 /// can finish booting Marlin without being stuck in a reboot loop.
 fn wait_for_reconnect(
     port_opt: Option<&str>,
-    baud: u32,
+    known_baud: u32,
     running: &AtomicBool,
 ) -> Result<(String, u32, Transport), String> {
-    eprintln!("Waiting for printer to come back online (DTR-safe reconnect)...");
+    eprintln!("Waiting for printer to come back online (DTR-safe reconnect @ {known_baud} baud)...");
     while !is_stop_requested(Some(running)) {
         if let Ok(port_name) = resolve_port(port_opt) {
-            if let Ok((active_baud, ser)) = open_and_probe(
-                &port_name,
-                baud,
-                Duration::from_secs(10),
-                Some(running),
-            ) {
-                eprintln!("Printer is back online on {port_name} ({active_baud} baud)!");
-                return Ok((port_name, active_baud, ser));
+            let attempt = if port_name.starts_with("tcp://") {
+                open_tcp(&port_name).map(Transport::Tcp)
+            } else {
+                open_serial(&port_name, known_baud).map(Transport::Serial)
+            };
+            if let Ok(mut tr) = attempt {
+                // Keep port open up to 6s per attempt so slow DTR-reset boards finish booting
+                if probe_port_ready(&mut tr, Duration::from_secs(6), Some(running)) {
+                    eprintln!("Printer is back online on {port_name} ({known_baud} baud)!");
+                    return Ok((port_name, known_baud, tr));
+                }
+                tr.clear_buffers();
             }
         }
-        for _ in 0..30 {
+        for _ in 0..20 {
             if is_stop_requested(Some(running)) {
                 clear_stop_flag();
                 return Err("Stopped while waiting for power recovery".to_string());
@@ -803,6 +818,7 @@ pub fn stream_print(
         let rec_line = *rec_line;
         let rec_z = *rec_z;
 
+        port.clear_buffers();
         drop(port);
         let (new_port_name, new_baud, mut new_port) =
             wait_for_reconnect(port_opt, active_baud, &running)?;
